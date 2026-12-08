@@ -1,0 +1,143 @@
+"""Application factory and lifespan management."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Any
+
+import boto3
+import structlog
+from botocore.client import BaseClient
+from botocore.config import Config as BotoConfig
+from fastapi import FastAPI
+from redis.asyncio import Redis
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+from hocwacht import __version__
+from hocwacht.api.v1.endpoints import health
+from hocwacht.api.v1.router import router as api_v1_router
+from hocwacht.core.config import Settings, get_settings
+from hocwacht.core.exceptions import register_exception_handlers
+from hocwacht.core.logging import configure_logging
+from hocwacht.core.request_context import RequestContextMiddleware
+from hocwacht.db.session import build_engine, build_session_factory
+
+logger = structlog.get_logger(__name__)
+
+
+def _build_s3_client(settings: Settings) -> BaseClient:
+    """Create a boto3 client with short timeouts suitable for readiness."""
+    return boto3.client(
+        "s3",
+        endpoint_url=settings.s3_endpoint_url,
+        aws_access_key_id=settings.s3_access_key,
+        aws_secret_access_key=settings.s3_secret_key.get_secret_value(),
+        region_name=settings.s3_region,
+        config=BotoConfig(
+            signature_version="s3v4",
+            s3={"addressing_style": "path"},
+            connect_timeout=settings.readiness_timeout_seconds,
+            read_timeout=settings.readiness_timeout_seconds,
+            retries={"max_attempts": 0, "mode": "standard"},
+        ),
+    )
+
+
+async def _close_quietly(name: str, closer: Any) -> None:
+    """Close a resource during shutdown without hiding other cleanup steps."""
+    try:
+        result = closer()
+        if hasattr(result, "__await__"):
+            await result
+    except Exception as exc:  # noqa: BLE001 - shutdown must continue for other resources
+        logger.warning(
+            "resource_close_failed",
+            resource=name,
+            error_type=type(exc).__name__,
+        )
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    """Create and tear down process-scoped resources."""
+    settings: Settings = app.state.settings
+
+    logger.info(
+        "application_starting",
+        version=__version__,
+        environment=settings.environment,
+        debug=settings.debug,
+    )
+
+    engine: AsyncEngine = build_engine(settings)
+    app.state.db_engine = engine
+    app.state.db_session_factory = build_session_factory(engine)
+
+    redis_client = Redis.from_url(
+        settings.redis_url,
+        encoding="utf-8",
+        decode_responses=True,
+        socket_connect_timeout=settings.redis_connect_timeout_seconds,
+        socket_timeout=settings.redis_socket_timeout_seconds,
+        health_check_interval=30,
+    )
+    app.state.redis = redis_client
+
+    s3_client = _build_s3_client(settings)
+    app.state.s3_client = s3_client
+
+    logger.info("application_started")
+
+    try:
+        yield
+    finally:
+        logger.info("application_stopping")
+        # Close in dependency order.  Each step is isolated so one bad resource
+        # cannot prevent the rest of the process from shutting down.
+        close_redis = getattr(redis_client, "aclose", None) or getattr(
+            redis_client, "close", None
+        )
+        if close_redis is not None:
+            await _close_quietly("redis", close_redis)
+        await _close_quietly("postgres", engine.dispose)
+        close_s3 = getattr(s3_client, "close", None)
+        if close_s3 is not None:
+            await _close_quietly("s3", close_s3)
+        logger.info("application_stopped")
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    """Build an isolated FastAPI application.
+
+    Tests can pass explicit settings; production calls ``create_app()`` and
+    lets the process-wide settings cache load ``HOCWACHT_*`` values.
+    """
+    resolved_settings = settings or get_settings()
+    configure_logging(resolved_settings)
+
+    app = FastAPI(
+        title="Hocwacht",
+        description="Webhook relay, replay, and observability platform.",
+        version=__version__,
+        debug=resolved_settings.debug,
+        lifespan=lifespan,
+    )
+    app.state.settings = resolved_settings
+
+    app.add_middleware(RequestContextMiddleware)
+    register_exception_handlers(app)
+
+    app.include_router(health.router)
+    app.include_router(api_v1_router, prefix=resolved_settings.api_v1_prefix)
+
+    return app
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily provide the conventional ``hocwacht.main:app`` entrypoint."""
+    if name == "app":
+        application = create_app()
+        globals()["app"] = application
+        return application
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

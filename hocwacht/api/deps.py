@@ -1,0 +1,79 @@
+"""FastAPI dependencies for shared application resources."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from typing import Annotated
+
+from botocore.client import BaseClient
+from fastapi import Depends, Request
+from redis.asyncio import Redis
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from hocwacht.core.config import Settings
+from hocwacht.core.exceptions import HocwachtError
+
+_DEPENDENCY_UNAVAILABLE = "A required application dependency is not available"
+
+
+def get_app_settings(request: Request) -> Settings:
+    """Return the settings bound to this application instance."""
+    return request.app.state.settings
+
+
+async def get_db_session(request: Request) -> AsyncIterator[AsyncSession]:
+    """Yield a request-scoped database session.
+
+    The session is rolled back if the request handler raises.  Handlers own
+    their commits so a read-only request never leaves an open transaction
+    behind.
+    """
+    factory = getattr(request.app.state, "db_session_factory", None)
+    if factory is None:
+        raise HocwachtError(
+            _DEPENDENCY_UNAVAILABLE,
+            code="dependency_unavailable",
+            status_code=503,
+        )
+
+    async with factory() as session:
+        try:
+            yield session
+        except Exception:
+            await session.rollback()
+            raise
+
+
+def get_redis_client(request: Request) -> Redis:
+    """Return the application-wide async Redis client (connection pool only)."""
+    client = getattr(request.app.state, "redis", None)
+    if client is None:
+        raise HocwachtError(
+            _DEPENDENCY_UNAVAILABLE,
+            code="dependency_unavailable",
+            status_code=503,
+        )
+    return client
+
+
+def get_s3_client(request: Request) -> BaseClient:
+    """Return the application-wide boto3 S3 client."""
+    client = getattr(request.app.state, "s3_client", None)
+    if client is None:
+        raise HocwachtError(
+            _DEPENDENCY_UNAVAILABLE,
+            code="dependency_unavailable",
+            status_code=503,
+        )
+    return client
+
+
+# Convenient annotated aliases for endpoint signatures.
+DbSession = Annotated[AsyncSession, Depends(get_db_session)]
+RedisClient = Annotated[Redis, Depends(get_redis_client)]
+S3Client = Annotated[BaseClient, Depends(get_s3_client)]
+AppSettings = Annotated[Settings, Depends(get_app_settings)]
+
+# Backwards-friendly aliases used by earlier feature skeletons.
+get_db = get_db_session
+get_redis = get_redis_client

@@ -1,0 +1,132 @@
+"""Application configuration.
+
+Configuration is loaded once, at application startup, from ``HOCWACHT_*``
+environment variables (and an optional local ``.env`` file).  Required values
+have no defaults on purpose: a missing secret or dependency URL should stop the
+process before the application starts serving traffic.
+"""
+
+from __future__ import annotations
+
+from functools import lru_cache
+
+from pydantic import Field, SecretStr, ValidationError, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Runtime configuration for Hocwacht."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="HOCWACHT_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        case_sensitive=False,
+        extra="ignore",
+        validate_default=True,
+    )
+
+    # Application ---------------------------------------------------------
+    service_name: str = "hocwacht"
+    environment: str = "local"
+    debug: bool = False
+    secret_key: SecretStr = Field(..., min_length=8)
+    log_level: str = "INFO"
+    log_json: bool = True
+    api_v1_prefix: str = "/api/v1"
+
+    # PostgreSQL ----------------------------------------------------------
+    database_url: str = Field(..., min_length=1)
+    database_echo: bool = False
+    database_pool_size: int = Field(default=5, ge=1)
+    database_max_overflow: int = Field(default=10, ge=0)
+
+    # Redis ---------------------------------------------------------------
+    redis_url: str = Field(..., min_length=1)
+    redis_connect_timeout_seconds: float = Field(default=2.0, gt=0)
+    redis_socket_timeout_seconds: float = Field(default=2.0, gt=0)
+
+    # Celery --------------------------------------------------------------
+    celery_broker_url: str | None = None
+    celery_result_backend: str | None = None
+
+    # S3 / object storage -------------------------------------------------
+    s3_endpoint_url: str = Field(..., min_length=1)
+    s3_access_key: str = Field(..., min_length=1)
+    s3_secret_key: SecretStr = Field(..., min_length=1)
+    s3_bucket_payloads: str = Field(..., min_length=1)
+    s3_region: str = "us-east-1"
+
+    # Operational behaviour ----------------------------------------------
+    readiness_timeout_seconds: float = Field(default=3.0, gt=0)
+    shutdown_timeout_seconds: float = Field(default=30.0, gt=0)
+
+    @field_validator("log_level")
+    @classmethod
+    def _normalise_log_level(cls, value: str) -> str:
+        level = value.upper()
+        if level not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
+            raise ValueError(
+                "HOCWACHT_LOG_LEVEL must be one of DEBUG, INFO, WARNING, ERROR or CRITICAL"
+            )
+        return level
+
+    @field_validator("environment")
+    @classmethod
+    def _normalise_environment(cls, value: str) -> str:
+        value = value.strip().lower()
+        if not value:
+            raise ValueError("HOCWACHT_ENVIRONMENT must not be empty")
+        return value
+
+    @field_validator("database_url")
+    @classmethod
+    def _normalise_database_url(cls, value: str) -> str:
+        """Normalise legacy PostgreSQL URLs to the installed psycopg driver."""
+        value = value.strip()
+        if value.startswith("postgres://"):
+            value = "postgresql+psycopg://" + value[len("postgres://") :]
+        elif value.startswith("postgresql://"):
+            value = "postgresql+psycopg://" + value[len("postgresql://") :]
+        return value
+
+    @field_validator("celery_broker_url", "celery_result_backend", mode="before")
+    @classmethod
+    def _empty_string_as_none(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @property
+    def broker_url(self) -> str:
+        """Celery broker URL, defaulting to the main Redis instance."""
+        return self.celery_broker_url or self.redis_url
+
+    @property
+    def result_backend(self) -> str:
+        """Celery result backend, defaulting to the main Redis instance."""
+        return self.celery_result_backend or self.redis_url
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return the process-wide settings instance.
+
+    The cache keeps configuration consistent for the lifetime of a process.
+    Tests that need different settings should call ``get_settings.cache_clear()``
+    or pass a ``Settings`` instance directly to ``create_app``.
+    """
+    try:
+        return Settings()
+    except ValidationError as exc:
+        problems = []
+        for error in exc.errors(include_url=False):
+            field = ".".join(str(part) for part in error.get("loc", ()))
+            problems.append(f"  HOCWACHT_{field.upper()}: {error['msg']}")
+        message = (
+            "Invalid Hocwacht configuration. Missing or invalid environment "
+            "variables:\n" + "\n".join(problems)
+        )
+        # Do not chain the pydantic error: its context can include raw values
+        # (including secrets) that should never be printed at startup.
+        raise RuntimeError(message) from None
