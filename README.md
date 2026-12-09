@@ -223,6 +223,76 @@ headers = {
 }
 ```
 
+### Feature 5 — Routing rules and delivery scheduling
+
+An accepted event is matched against the organization's rules and turned into
+delivery rows and outbox records **in the same transaction** as the event.
+
+- **Schema** (`alembic/versions/000004_routing_outbox.py`):
+  - `routing_rules` — `org_id`, optional `source_id` (null matches every
+    source), `destination_id`, `name`, `event_type_pattern`, `conditions`
+    (JSONB), `priority`, `stop_on_match`, `enabled`, `version`, `deleted_at`,
+    timestamps. Indexed on `(org_id, enabled, priority)`.
+  - `deliveries` — `org_id`, `event_id`, `destination_id`, optional
+    `routing_rule_id`, `delivery_mode` (`live`, `test`, `replay`), `status`
+    (`pending` until the worker claims it), `attempts`, `next_attempt_at`,
+    `last_error`, `delivered_at`, timestamps. A partial unique index guarantees
+    at most one **live** delivery per `(event_id, destination_id)`; test and
+    replay rows are exempt.
+  - `outbox_events` — `org_id`, `aggregate_type`, `aggregate_id`, `event_type`,
+    JSON `payload`, `status`, `available_at`, `dispatched_at`, `attempts`,
+    `last_error`, timestamps. A unique `(aggregate_type, aggregate_id,
+    event_type)` constraint prevents duplicate outbox rows for one delivery.
+- **Evaluator** (`hocwacht/services/routing/routing_rule_evaluator.py`): a pure
+  `matches(rule, event)` function over the canonical event (`source_id`,
+  `event_type`, stored `payload`). Conditions are combined with AND and support
+  `eq`, `ne`, `in`, `exists`, `gt`, `lt`, and `contains`; fields use dotted
+  paths such as `data.amount` or `items.0.sku`. Event patterns are shell-style
+  globs (`payment.*`, `*`). Disabled rules never match. Lower `priority` values
+  run first; `stop_on_match` ends evaluation after that rule. A malformed rule
+  is treated as a non-match so it cannot break ingestion.
+- **Ingestion flow** (`hocwacht/api/v1/endpoints/webhooks.py`): insert the
+  event, evaluate active rules, insert one live delivery per matched
+  destination, insert an outbox row per delivery, write `event.received`, and
+  commit. Routing runs inside a savepoint: a routing error is logged and the
+  event plus its audit row still commit. Duplicate destinations across rules
+  are collapsed.
+- **Rule cache** (`hocwacht/services/routing/rule_cache.py`): active rules are
+  cached in Redis per `(org, source)` for
+  `HOCWACHT_ROUTING_RULES_CACHE_TTL_SECONDS` (default `30`). Every rule write
+  invalidates all cached source variants for the organization. Redis failures
+  fall back to PostgreSQL.
+- **Outbox dispatcher** (`hocwacht/services/delivery/outbox_dispatcher.py`):
+  claims pending rows with `FOR UPDATE SKIP LOCKED`, enqueues
+  `hocwacht.execute_delivery`, then marks the row `dispatched`. Celery Beat runs
+  `hocwacht.dispatch_outbox` every 5 seconds. Enqueue happens before the mark,
+  so a crash in between re-enqueues the task; `execute_delivery` is idempotent.
+  Failed enqueues stay pending and retry with bounded backoff.
+- **Rule CRUD**: `POST/GET/PATCH/DELETE /v1/routing-rules`. PATCH requires
+  `If-Match` (`428` when missing, `412` when stale) and bumps `version`.
+  Mutations require `rules:manage`; reads require `read`. A rule's destination
+  (and optional source) must belong to the caller's organization, otherwise the
+  request returns `422` with `invalid_destination` or `invalid_source`.
+- **Delivery execution**: Feature 5 only schedules work. `execute_delivery`
+  claims a delivery by moving it to `queued`; the HTTP delivery, retries, and
+  dead-letter handling land in later features.
+
+Example rule:
+
+```json
+{
+  "name": "High-value paid payments",
+  "destination_id": "…",
+  "event_type_pattern": "payment.*",
+  "conditions": [
+    {"field": "data.status", "op": "eq", "value": "paid"},
+    {"field": "data.amount", "op": "gt", "value": 100}
+  ],
+  "priority": 10,
+  "stop_on_match": false
+}
+```
+
 ### Continuous integration
 
 `.github/workflows/ci.yml` runs on every push and pull request:
@@ -231,7 +301,7 @@ headers = {
 | --- | --- |
 | `lint` | Ruff check + format check over `hocwacht`, `tests`, `alembic`, and `scripts` (pinned version for local/CI parity). |
 | `test` | Pytest on Python 3.14 against a PostgreSQL 16 service; the test database is created and migrated automatically. |
-| `docker-smoke` | Builds the Compose stack, waits for `/health`, asserts `/health/ready` is `200`, verifies `X-Request-ID` echo, bootstraps a tenant and resolves it via `/v1/principal`, runs `scripts/smoke_feature3.py` (source secret-once, ETag `428`/`412`, destination SSRF rejection, header redaction, soft delete, audit rows), runs `scripts/smoke_feature4.py` (signed webhook `202`, duplicate `200`, invalid signature `401`, malformed JSON `400`, non-JSON `415`, oversize `413`, event/audit rows), and asserts readiness flips to `503` (liveness stays `200`) while Redis is stopped. |
+| `docker-smoke` | Builds the Compose stack, waits for `/health`, asserts `/health/ready` is `200`, verifies `X-Request-ID` echo, bootstraps a tenant and resolves it via `/v1/principal`, runs `scripts/smoke_feature3.py` (source secret-once, ETag `428`/`412`, destination SSRF rejection, header redaction, soft delete, audit rows), runs `scripts/smoke_feature4.py` (signed webhook `202`, duplicate `200`, invalid signature `401`, malformed JSON `400`, non-JSON `415`, oversize `413`, event/audit rows), runs `scripts/smoke_feature5.py` (two-rule fan-out, duplicate suppression, rule ETag `428`/`412`/`200`), asserts 2 deliveries and 2 outbox rows, waits for Beat + the worker to mark them dispatched/queued, and asserts readiness flips to `503` (liveness stays `200`) while Redis is stopped. |
 
 ---
 
@@ -355,9 +425,11 @@ Optional variables (with defaults) include `HOCWACHT_ENVIRONMENT`,
 `HOCWACHT_CELERY_RESULT_BACKEND`, `HOCWACHT_S3_REGION`,
 `HOCWACHT_READINESS_TIMEOUT_SECONDS`, `HOCWACHT_SHUTDOWN_TIMEOUT_SECONDS`,
 `HOCWACHT_SSRF_ALLOW_PRIVATE_TARGETS` (default `false`),
-`HOCWACHT_SSRF_ALLOW_HOSTS` (comma-separated allowlist), and
-`HOCWACHT_WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS` (default `300`). See
-`.env.example` for the full set.
+`HOCWACHT_SSRF_ALLOW_HOSTS` (comma-separated allowlist),
+`HOCWACHT_WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS` (default `300`),
+`HOCWACHT_ROUTING_RULES_CACHE_TTL_SECONDS` (default `30`), and
+`HOCWACHT_OUTBOX_BATCH_SIZE` (default `100`). See `.env.example` for the full
+set.
 
 Missing required values produce an immediate error such as:
 
@@ -395,6 +467,11 @@ Official Postgres image variables (`HOCWACHT_POSTGRES_DB`,
 | `PATCH` | `/v1/destinations/{destination_id}` | Update a destination. Requires `If-Match`. |
 | `DELETE` | `/v1/destinations/{destination_id}` | Soft-delete a destination. Returns `204`; requires `config:delete`. |
 | `POST` | `/v1/webhooks/{source_id}` | Receive a signed webhook. No bearer key; the source signature authenticates the request. |
+| `POST` | `/v1/routing-rules` | Create a rule that maps matching events to one destination; requires `rules:manage`. |
+| `GET` | `/v1/routing-rules` | List the caller's organization's rules ordered by priority. |
+| `GET` | `/v1/routing-rules/{rule_id}` | Get a rule. Returns an `ETag` version. |
+| `PATCH` | `/v1/routing-rules/{rule_id}` | Update a rule. Requires `If-Match`; `428` when missing, `412` when stale. |
+| `DELETE` | `/v1/routing-rules/{rule_id}` | Soft-delete and disable a rule. Returns `204`; requires `rules:manage`. |
 
 Authenticate admin calls with a bearer token:
 
@@ -530,6 +607,22 @@ Current coverage:
   adapters, duplicate IDs, `org_id` isolation through the source lookup, secret
   rotation, atomic event/audit rollback, and 100 concurrent duplicates creating
   one row.
+- `tests/unit/test_routing_rule_evaluator.py` — table-driven coverage of every
+  condition operator, event-type globs, source filters, disabled and malformed
+  rules, AND-combined conditions, dotted paths, priority order, and
+  `stop_on_match`.
+- `tests/unit/test_rule_cache.py` — per-org/source cache keys, cache hits
+  skipping PostgreSQL, TTL on miss, org-scoped invalidation, and fail-open
+  behaviour when Redis is unavailable.
+- `tests/integration/test_routing_rules_api.py` — rule CRUD, ETag
+  `428`/`412`/`400`, version bumps, soft delete, condition validation,
+  cross-org source/destination rejection (`422`), permissions, audit rows, and
+  organization scoping.
+- `tests/integration/test_deliveries_api.py` — two-rule fan-out, duplicate
+  destination collapse, `stop_on_match` and priority, disabled rules, source
+  filters, payload conditions, live-delivery uniqueness (and replay exemption),
+  outbox enqueue/dispatch/backoff/crash re-enqueue, bad-rule isolation, and
+  routing-error isolation from event storage.
 
 ---
 
@@ -540,17 +633,17 @@ hocwacht/
   api/            # dependencies, authentication, versioned routers/endpoints
   core/           # config, logging, request context, security, policy, encryption, signatures, SSRF, ETag, exceptions
   db/             # SQLAlchemy base, metadata, mixins, engine/session factory
-  models/         # organizations, users, API keys, audit logs, sources, destinations, events
+  models/         # organizations, users, API keys, audit logs, sources, destinations, events, routing rules, deliveries, outbox
   repositories/   # tenant-scoped database queries
   schemas/        # request/response models
-  services/       # audit, tenancy, sources, destinations, ingestion
+  services/       # audit, tenancy, sources, destinations, ingestion, routing, delivery
   utils/          # shared time and helper modules
-  workers/        # Celery application (placeholder tasks)
+  workers/        # Celery application and tasks (outbox dispatcher, delivery claim)
   main.py         # create_app(), lifespan, entrypoint
-alembic/          # migrations (000001_tenancy, 000002_sources_destinations, 000003_events)
+alembic/          # migrations (000001_tenancy, 000002_sources_destinations, 000003_events, 000004_routing_outbox)
 database/         # SQL schema and seeds
 docs/             # OpenAPI spec, Swagger UI page, ERD
-scripts/          # bootstrap_org.py, export_openapi.py, smoke_feature3.py, smoke_feature4.py
+scripts/          # bootstrap_org.py, export_openapi.py, smoke_feature3.py, smoke_feature4.py, smoke_feature5.py
 tests/            # unit and integration tests
 .github/workflows/ci.yml
 Dockerfile
@@ -576,6 +669,12 @@ and the Alembic migrations in `alembic/versions/`. Current migrations:
   `sources.max_payload_bytes`. Events carry the provider metadata, normalised
   `payload` (JSONB), the exact `raw_body` (bytea), a `status` of `received`,
   and a unique `(org_id, source_id, idempotency_key)` index.
+- `alembic/versions/000004_routing_outbox.py` — `routing_rules`, `deliveries`,
+  and `outbox_events`. Rules are indexed on `(org_id, enabled, priority)`;
+  deliveries have a partial unique index on `(event_id, destination_id) WHERE
+  delivery_mode = 'live'`; the outbox has a unique
+  `(aggregate_type, aggregate_id, event_type)` constraint and a
+  `(status, available_at)` index for the dispatcher.
 
 Useful commands:
 
@@ -596,6 +695,9 @@ described above and in `docs/openapi.json`):
 
 ## Not built yet
 
-The package skeleton still contains modules for routing, delivery, retries, and
-replay, but they are empty placeholders. They will be documented here as each
-feature lands.
+- **HTTP delivery execution**: `execute_delivery` currently claims a delivery by
+  moving it to `queued`. Signing outbound requests, retries, backoff scheduling,
+  and dead-letter handling are not implemented yet.
+- **Replay**: replay delivery mode and the replay API/service are placeholders.
+- **Public delivery and dead-letter APIs**: listing deliveries, attempts, and
+  dead-letter entries is not exposed yet.

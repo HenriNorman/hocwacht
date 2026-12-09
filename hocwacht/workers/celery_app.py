@@ -43,5 +43,10 @@ celery.conf.update(
     task_send_sent_event=True,
     broker_connection_retry_on_startup=True,
     broker_transport_options={"visibility_timeout": 3_600},
-    beat_schedule={},
+    beat_schedule={
+        "dispatch-outbox": {
+            "task": "hocwacht.dispatch_outbox",
+            "schedule": 5.0,
+        }
+    },
 )

@@ -8,6 +8,7 @@ from hocwacht.api.v1.endpoints import (
     api_keys,
     destinations,
     principal,
+    routing_rules,
     sources,
     webhooks,
 )
@@ -17,4 +18,5 @@ router.include_router(principal.router)
 router.include_router(api_keys.router)
 router.include_router(sources.router)
 router.include_router(destinations.router)
+router.include_router(routing_rules.router)
 router.include_router(webhooks.router)

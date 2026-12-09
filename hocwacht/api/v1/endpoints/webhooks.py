@@ -11,6 +11,7 @@ import json
 from typing import Any
 from uuid import UUID
 
+import structlog
 from fastapi import APIRouter, Request, Response, status
 from sqlalchemy.exc import IntegrityError
 
@@ -34,9 +35,12 @@ from hocwacht.schemas.event import WebhookAccepted
 from hocwacht.services.audit import audit_service
 from hocwacht.services.audit.audit_service import AuditAction
 from hocwacht.services.ingestion import idempotency, providers
+from hocwacht.services.routing import event_router, rule_cache
 from hocwacht.services.sources import source_service
 
 router = APIRouter(prefix="/webhooks", tags=["webhooks"])
+
+logger = structlog.get_logger(__name__)
 
 
 @router.post(
@@ -141,6 +145,27 @@ async def receive_webhook(
     try:
         event_repo.add(session, event)
         await session.flush()
+
+        # Routing is isolated in a savepoint: a bad rule or a transient routing
+        # error must not discard the event that was just accepted.
+        try:
+            async with session.begin_nested():
+                rules = await rule_cache.get_active_rules(
+                    session,
+                    redis,
+                    org_id=org_id,
+                    source_id=event_source_id,
+                    ttl_seconds=settings.routing_rules_cache_ttl_seconds,
+                )
+                await event_router.route_event(session, event=event, rules=rules)
+        except Exception:  # ingestion must survive routing failure
+            logger.warning(
+                "event_routing_failed",
+                event_id=str(event.id),
+                source_id=str(event_source_id),
+                exc_info=True,
+            )
+
         audit_service.record_source(
             session,
             org_id=org_id,

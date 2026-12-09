@@ -204,6 +204,54 @@ jobs:
           echo "event_audit_rows=$audits"
           test "$audits" = "1"
 
+      - name: Verify routing fan-out, outbox dispatch, and rule concurrency
+        run: |
+          set -euo pipefail
+          key=$(docker compose exec -T api python scripts/bootstrap_org.py \
+            --org-name "CI Feature 5" \
+            --org-slug ci-feature5 \
+            --email ci-feature5@smoke.test \
+            | awk '/^API key:/ { print $3 }')
+          test -n "$key"
+
+          python3 scripts/smoke_feature5.py "$key"
+
+          q() {
+            docker compose exec -T postgres psql -U postgres -d hocwacht \
+              -tAc "$1" | tr -d '[:space:]'
+          }
+          org="(SELECT id FROM organizations WHERE slug = 'ci-feature5')"
+
+          deliveries=$(q "SELECT count(*) FROM deliveries WHERE org_id = $org")
+          echo "deliveries=$deliveries"
+          test "$deliveries" = "2"
+
+          events=$(q "SELECT count(*) FROM events WHERE org_id = $org")
+          echo "events=$events"
+          test "$events" = "2"
+
+          rows=$(q "SELECT count(*) FROM outbox_events WHERE org_id = $org")
+          echo "outbox_rows=$rows"
+          test "$rows" = "2"
+
+          # Beat dispatches the outbox and the worker claims both deliveries.
+          # Poll because beat runs on a short interval.
+          for attempt in $(seq 1 30); do
+            dispatched=$(q "SELECT count(*) FROM outbox_events WHERE org_id = $org AND status = 'dispatched'")
+            queued=$(q "SELECT count(*) FROM deliveries WHERE org_id = $org AND status = 'queued'")
+            echo "attempt=$attempt dispatched=$dispatched queued=$queued"
+            if [ "$dispatched" = "2" ] && [ "$queued" = "2" ]; then
+              break
+            fi
+            sleep 1
+          done
+          test "$dispatched" = "2"
+          test "$queued" = "2"
+
+          rules=$(q "SELECT count(*) FROM routing_rules WHERE org_id = $org")
+          echo "rules=$rules"
+          test "$rules" = "2"
+
       - name: Readiness reflects a dependency outage while liveness stays green
         run: |
           set -euo pipefail

@@ -11,7 +11,7 @@ session start.  Override the server with ``HOCWACHT_TEST_DATABASE_URL``.
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -103,8 +103,9 @@ def _truncate(engine: Engine) -> None:
     with engine.begin() as connection:
         connection.execute(
             text(
-                "TRUNCATE TABLE audit_logs, api_keys, destinations, events, "
-                "sources, users, organizations RESTART IDENTITY CASCADE"
+                "TRUNCATE TABLE audit_logs, api_keys, deliveries, destinations, "
+                "events, outbox_events, routing_rules, sources, users, "
+                "organizations RESTART IDENTITY CASCADE"
             )
         )
 
@@ -115,6 +116,24 @@ def clean_db(db_engine: Engine) -> Iterator[None]:
     _truncate(db_engine)
     yield
     _truncate(db_engine)
+
+
+@pytest.fixture
+async def async_session(database_url: str) -> AsyncIterator[Any]:
+    """Yield an async session for services that run inside the API worker."""
+    from sqlalchemy.ext.asyncio import (
+        AsyncSession,
+        async_sessionmaker,
+        create_async_engine,
+    )
+
+    engine = create_async_engine(database_url, poolclass=NullPool)
+    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    try:
+        async with factory() as session:
+            yield session
+    finally:
+        await engine.dispose()
 
 
 @pytest.fixture

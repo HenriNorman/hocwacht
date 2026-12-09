@@ -31,6 +31,9 @@ class AuditAction(StrEnum):
     DESTINATION_CREATED = "destination.created"
     DESTINATION_UPDATED = "destination.updated"
     DESTINATION_DELETED = "destination.deleted"
+    ROUTING_RULE_CREATED = "routing_rule.created"
+    ROUTING_RULE_UPDATED = "routing_rule.updated"
+    ROUTING_RULE_DELETED = "routing_rule.deleted"
     EVENT_RECEIVED = "event.received"
 
 
