@@ -32,15 +32,29 @@ jobs:
         run: python -m pip install "ruff==${RUFF_VERSION}"
 
       - name: Ruff check
-        run: ruff check hocwacht tests alembic --output-format=github
+        run: ruff check hocwacht tests alembic scripts --output-format=github
 
       - name: Ruff format check
-        run: ruff format --check hocwacht tests alembic
+        run: ruff format --check hocwacht tests alembic scripts
 
   test:
     name: Tests
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
 
@@ -56,6 +70,8 @@ jobs:
           python -m pip install -r requirements-dev.txt
 
       - name: Run tests
+        env:
+          HOCWACHT_TEST_DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/hocwacht_test
         run: pytest -q tests
 
   docker-smoke:
@@ -112,6 +128,28 @@ jobs:
             | awk -F': ' 'tolower($1) == "x-request-id" { print $2 }')
           echo "x-request-id=$request_id"
           test "$request_id" = "ci-smoke-123"
+
+      - name: Verify tenancy bootstrap and principal resolution
+        run: |
+          set -euo pipefail
+          key=$(docker compose exec -T api python scripts/bootstrap_org.py \
+            --org-name "CI Smoke" \
+            --org-slug ci-smoke \
+            --email ci@smoke.test \
+            | awk '/^API key:/ { print $3 }')
+          test -n "$key"
+
+          principal=$(curl -sS \
+            -H "Authorization: Bearer $key" \
+            http://127.0.0.1:8000/v1/principal)
+          echo "$principal"
+          echo "$principal" | python3 -c '
+          import json, sys
+          body = json.load(sys.stdin)
+          assert body["org"]["slug"] == "ci-smoke"
+          assert body["role"] == "owner"
+          assert body["actor_type"] == "api_key"
+          '
 
       - name: Readiness reflects a dependency outage while liveness stays green
         run: |

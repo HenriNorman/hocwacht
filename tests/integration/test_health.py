@@ -2,43 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from hocwacht.api.v1.endpoints import health
-from hocwacht.core.config import Settings
-from hocwacht.main import create_app
-
-
-def _test_settings() -> Settings:
-    return Settings(
-        environment="test",
-        debug=False,
-        secret_key="test-secret-key",
-        log_level="WARNING",
-        log_json=False,
-        database_url="postgresql+psycopg://postgres:postgres@localhost:5432/hocwacht",
-        redis_url="redis://localhost:6379/15",
-        s3_endpoint_url="http://localhost:9000",
-        s3_access_key="test",
-        s3_secret_key="test",
-        s3_bucket_payloads="hocwacht-test",
-        readiness_timeout_seconds=0.2,
-    )
-
-
-@pytest.fixture
-def app() -> FastAPI:
-    return create_app(_test_settings())
-
-
-@pytest.fixture
-def client(app: FastAPI) -> Iterator[TestClient]:
-    with TestClient(app) as test_client:
-        yield test_client
 
 
 def test_liveness_returns_request_id(client: TestClient) -> None:

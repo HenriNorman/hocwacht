@@ -1,0 +1,14 @@
+"""SQLAlchemy models.
+
+Importing this package registers every model on ``Base.metadata`` so Alembic
+and ``create_all`` see the complete schema.
+"""
+
+from __future__ import annotations
+
+from hocwacht.models.api_key import ApiKey
+from hocwacht.models.audit_log import AuditLog
+from hocwacht.models.organization import Organization
+from hocwacht.models.user import User
+
+__all__ = ["ApiKey", "AuditLog", "Organization", "User"]

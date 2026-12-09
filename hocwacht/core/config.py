@@ -33,7 +33,7 @@ class Settings(BaseSettings):
     secret_key: SecretStr = Field(..., min_length=8)
     log_level: str = "INFO"
     log_json: bool = True
-    api_v1_prefix: str = "/api/v1"
+    api_v1_prefix: str = "/v1"
 
     # PostgreSQL ----------------------------------------------------------
     database_url: str = Field(..., min_length=1)
