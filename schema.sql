@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict hv13mMlwDUX4q92Ho02NroGL2ndzUhDdTOUqbvji4fpAI0NeyebZ4gazamGJvix
+\restrict i6l9rxxWfk8vL47qRWB0IUtp2FOdNf63S5QowiXHafOnUXlipEc28ynPKgcs1lg
 
 -- Dumped from database version 16.15
 -- Dumped by pg_dump version 16.15
@@ -100,6 +100,29 @@ CREATE TABLE public.destinations (
 ALTER TABLE public.destinations OWNER TO postgres;
 
 --
+-- Name: events; Type: TABLE; Schema: public; Owner: postgres
+--
+
+CREATE TABLE public.events (
+    id uuid NOT NULL,
+    org_id uuid NOT NULL,
+    source_id uuid NOT NULL,
+    provider character varying(32) DEFAULT 'generic'::character varying NOT NULL,
+    external_event_id character varying(255),
+    event_type character varying(255) NOT NULL,
+    occurred_at timestamp with time zone NOT NULL,
+    idempotency_key character varying(255) NOT NULL,
+    payload jsonb NOT NULL,
+    raw_body bytea NOT NULL,
+    status character varying(32) DEFAULT 'received'::character varying NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+ALTER TABLE public.events OWNER TO postgres;
+
+--
 -- Name: organizations; Type: TABLE; Schema: public; Owner: postgres
 --
 
@@ -129,7 +152,8 @@ CREATE TABLE public.sources (
     version integer DEFAULT 1 NOT NULL,
     deleted_at timestamp with time zone,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
-    updated_at timestamp with time zone DEFAULT now() NOT NULL
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    max_payload_bytes integer DEFAULT 1048576 NOT NULL
 );
 
 
@@ -187,6 +211,14 @@ ALTER TABLE ONLY public.destinations
 
 
 --
+-- Name: events pk_events; Type: CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.events
+    ADD CONSTRAINT pk_events PRIMARY KEY (id);
+
+
+--
 -- Name: organizations pk_organizations; Type: CONSTRAINT; Schema: public; Owner: postgres
 --
 
@@ -216,6 +248,14 @@ ALTER TABLE ONLY public.users
 
 ALTER TABLE ONLY public.api_keys
     ADD CONSTRAINT uq_api_keys_prefix UNIQUE (prefix);
+
+
+--
+-- Name: events uq_events_org_id_source_id_idempotency_key; Type: CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.events
+    ADD CONSTRAINT uq_events_org_id_source_id_idempotency_key UNIQUE (org_id, source_id, idempotency_key);
 
 
 --
@@ -278,6 +318,34 @@ CREATE INDEX ix_destinations_org_id_deleted_at ON public.destinations USING btre
 
 
 --
+-- Name: ix_events_org_id; Type: INDEX; Schema: public; Owner: postgres
+--
+
+CREATE INDEX ix_events_org_id ON public.events USING btree (org_id);
+
+
+--
+-- Name: ix_events_org_id_created_at; Type: INDEX; Schema: public; Owner: postgres
+--
+
+CREATE INDEX ix_events_org_id_created_at ON public.events USING btree (org_id, created_at);
+
+
+--
+-- Name: ix_events_source_id; Type: INDEX; Schema: public; Owner: postgres
+--
+
+CREATE INDEX ix_events_source_id ON public.events USING btree (source_id);
+
+
+--
+-- Name: ix_events_source_id_created_at; Type: INDEX; Schema: public; Owner: postgres
+--
+
+CREATE INDEX ix_events_source_id_created_at ON public.events USING btree (source_id, created_at);
+
+
+--
 -- Name: ix_sources_org_id; Type: INDEX; Schema: public; Owner: postgres
 --
 
@@ -331,6 +399,22 @@ ALTER TABLE ONLY public.destinations
 
 
 --
+-- Name: events fk_events_org_id_organizations; Type: FK CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.events
+    ADD CONSTRAINT fk_events_org_id_organizations FOREIGN KEY (org_id) REFERENCES public.organizations(id) ON DELETE CASCADE;
+
+
+--
+-- Name: events fk_events_source_id_sources; Type: FK CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.events
+    ADD CONSTRAINT fk_events_source_id_sources FOREIGN KEY (source_id) REFERENCES public.sources(id) ON DELETE CASCADE;
+
+
+--
 -- Name: sources fk_sources_org_id_organizations; Type: FK CONSTRAINT; Schema: public; Owner: postgres
 --
 
@@ -350,5 +434,5 @@ ALTER TABLE ONLY public.users
 -- PostgreSQL database dump complete
 --
 
-\unrestrict hv13mMlwDUX4q92Ho02NroGL2ndzUhDdTOUqbvji4fpAI0NeyebZ4gazamGJvix
+\unrestrict i6l9rxxWfk8vL47qRWB0IUtp2FOdNf63S5QowiXHafOnUXlipEc28ynPKgcs1lg
 
