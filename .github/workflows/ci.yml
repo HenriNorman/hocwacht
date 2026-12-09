@@ -55,6 +55,15 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
 
@@ -172,6 +181,28 @@ jobs:
             destination.created destination.updated destination.deleted; do
             echo "$actions" | grep -qx "$expected"
           done
+
+      - name: Verify webhook ingestion, signatures, dedupe, and limits
+        run: |
+          set -euo pipefail
+          key=$(docker compose exec -T api python scripts/bootstrap_org.py \
+            --org-name "CI Feature 4" \
+            --org-slug ci-feature4 \
+            --email ci-feature4@smoke.test \
+            | awk '/^API key:/ { print $3 }')
+          test -n "$key"
+
+          python3 scripts/smoke_feature4.py "$key"
+
+          events=$(docker compose exec -T postgres psql -U postgres -d hocwacht \
+            -tAc "SELECT count(*) FROM events e JOIN organizations o ON o.id = e.org_id WHERE o.slug = 'ci-feature4'")
+          echo "events=$events"
+          test "$events" = "1"
+
+          audits=$(docker compose exec -T postgres psql -U postgres -d hocwacht \
+            -tAc "SELECT count(*) FROM audit_logs a JOIN organizations o ON o.id = a.org_id WHERE o.slug = 'ci-feature4' AND a.action = 'event.received'")
+          echo "event_audit_rows=$audits"
+          test "$audits" = "1"
 
       - name: Readiness reflects a dependency outage while liveness stays green
         run: |

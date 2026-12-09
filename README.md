@@ -152,6 +152,77 @@ stops being valid as soon as the new one is issued. This is the simplest safe
 default. If zero-downtime rotation is needed later, keep the previous
 ciphertext in a short overlap window.
 
+### Feature 4 — Webhook ingestion and event store
+
+`POST /v1/webhooks/{source_id}` receives a signed webhook. It does **not** use a
+bearer API key: the source signature is the authentication. The source row is
+looked up by ID, and its `org_id` determines the tenant, so a client can never
+supply or spoof an organization.
+
+- **Schema** (`alembic/versions/000003_events.py`): `events` plus a new
+  `sources.max_payload_bytes` column (default 1 MiB, maximum 10 MiB). Events
+  store `org_id`, `source_id`, `provider`, `external_event_id`, `event_type`,
+  `occurred_at`, `idempotency_key`, `payload` (JSONB), `raw_body` (bytea),
+  `status` (`received` until routing lands), and timestamps. The unique index
+  `(org_id, source_id, idempotency_key)` is the deduplication authority.
+- **Signature verification** (`hocwacht/core/signatures.py`): a pure function
+  over the exact bytes received, using `hmac.compare_digest`. Three schemes are
+  detected from headers:
+  - `generic`: `X-Hocwacht-Timestamp` and `X-Hocwacht-Signature`
+    (`sha256=<hex>` or bare hex) over `<timestamp>.<raw body>`.
+  - `github`: `X-Hub-Signature-256` (`sha256=<hex>`) over the raw body.
+    GitHub does not sign a timestamp, so tolerance does not apply.
+  - `stripe`: `Stripe-Signature: t=<unix>,v1=<hex>` over
+    `<timestamp>.<raw body>`.
+  Timestamps outside `HOCWACHT_WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS` (default
+  `300`) are rejected with `401`.
+- **Request order** (`hocwacht/api/v1/endpoints/webhooks.py`): read the raw body
+  before any JSON parsing, enforce the source payload limit (`413`), verify the
+  signature and timestamp (`401`), require a JSON content type (`415`), then
+  parse JSON (`400`). The body is read in chunks and capped, so a lying
+  `Content-Length` cannot bypass the limit.
+- **Adapters** (`hocwacht/services/ingestion/providers.py`): normalise provider
+  metadata into `external_event_id`, `event_type`, `occurred_at`, and
+  `payload`. GitHub uses `X-GitHub-Delivery` and `X-GitHub-Event`; Stripe uses
+  `id`, `type`, and `created`; generic handlers read common body fields and
+  fall back to `webhook.received` and the receipt time.
+- **Idempotency** (`hocwacht/services/ingestion/idempotency.py`): the key
+  prefers the provider event ID, then an explicit `Idempotency-Key` header,
+  then a SHA-256 hash of the raw body. Redis claims the key with
+  `SET hocwacht:idem:{org}:{source}:{key} NX EX 86400` as a fast path. If Redis
+  is unavailable ingestion continues; the database unique index still prevents
+  duplicates.
+- **Responses**: a new event returns `202` with
+  `{"event_id": "...", "status": "accepted"}`. A duplicate returns `200` with
+  the original event ID and `status: "duplicate"`. Duplicates do not write a
+  second audit row.
+- **Audit and atomicity**: `event.received` is written in the same transaction
+  as the event. The actor is the source (`actor_type = "source"`,
+  `actor_id = source_id`). If the audit insert fails, the event insert rolls
+  back too.
+- **Raw payload storage**: `raw_body` preserves replay fidelity and `payload`
+  holds the normalised JSON. Payloads are capped per source, so inline storage
+  stays bounded; object storage can be introduced later without changing the
+  API.
+
+Example generic signature in Python:
+
+```python
+import hashlib, hmac, time
+
+timestamp = int(time.time())
+digest = hmac.new(
+    secret.encode(),
+    f"{timestamp}.".encode() + raw_body,
+    hashlib.sha256,
+).hexdigest()
+headers = {
+    "Content-Type": "application/json",
+    "X-Hocwacht-Timestamp": str(timestamp),
+    "X-Hocwacht-Signature": f"sha256={digest}",
+}
+```
+
 ### Continuous integration
 
 `.github/workflows/ci.yml` runs on every push and pull request:
@@ -160,7 +231,7 @@ ciphertext in a short overlap window.
 | --- | --- |
 | `lint` | Ruff check + format check over `hocwacht`, `tests`, `alembic`, and `scripts` (pinned version for local/CI parity). |
 | `test` | Pytest on Python 3.14 against a PostgreSQL 16 service; the test database is created and migrated automatically. |
-| `docker-smoke` | Builds the Compose stack, waits for `/health`, asserts `/health/ready` is `200`, verifies `X-Request-ID` echo, bootstraps a tenant and resolves it via `/v1/principal`, runs `scripts/smoke_feature3.py` (source secret-once, ETag `428`/`412`, destination SSRF rejection, header redaction, soft delete, audit rows), and asserts readiness flips to `503` (liveness stays `200`) while Redis is stopped. |
+| `docker-smoke` | Builds the Compose stack, waits for `/health`, asserts `/health/ready` is `200`, verifies `X-Request-ID` echo, bootstraps a tenant and resolves it via `/v1/principal`, runs `scripts/smoke_feature3.py` (source secret-once, ETag `428`/`412`, destination SSRF rejection, header redaction, soft delete, audit rows), runs `scripts/smoke_feature4.py` (signed webhook `202`, duplicate `200`, invalid signature `401`, malformed JSON `400`, non-JSON `415`, oversize `413`, event/audit rows), and asserts readiness flips to `503` (liveness stays `200`) while Redis is stopped. |
 
 ---
 
@@ -283,9 +354,10 @@ Optional variables (with defaults) include `HOCWACHT_ENVIRONMENT`,
 `HOCWACHT_API_V1_PREFIX` (default `/v1`), `HOCWACHT_CELERY_BROKER_URL`,
 `HOCWACHT_CELERY_RESULT_BACKEND`, `HOCWACHT_S3_REGION`,
 `HOCWACHT_READINESS_TIMEOUT_SECONDS`, `HOCWACHT_SHUTDOWN_TIMEOUT_SECONDS`,
-`HOCWACHT_SSRF_ALLOW_PRIVATE_TARGETS` (default `false`), and
-`HOCWACHT_SSRF_ALLOW_HOSTS` (comma-separated allowlist). See `.env.example`
-for the full set.
+`HOCWACHT_SSRF_ALLOW_PRIVATE_TARGETS` (default `false`),
+`HOCWACHT_SSRF_ALLOW_HOSTS` (comma-separated allowlist), and
+`HOCWACHT_WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS` (default `300`). See
+`.env.example` for the full set.
 
 Missing required values produce an immediate error such as:
 
@@ -322,8 +394,9 @@ Official Postgres image variables (`HOCWACHT_POSTGRES_DB`,
 | `GET` | `/v1/destinations/{destination_id}` | Get a destination. Returns an `ETag` version. |
 | `PATCH` | `/v1/destinations/{destination_id}` | Update a destination. Requires `If-Match`. |
 | `DELETE` | `/v1/destinations/{destination_id}` | Soft-delete a destination. Returns `204`; requires `config:delete`. |
+| `POST` | `/v1/webhooks/{source_id}` | Receive a signed webhook. No bearer key; the source signature authenticates the request. |
 
-Authenticate with a bearer token:
+Authenticate admin calls with a bearer token:
 
 ```bash
 curl http://localhost:8000/v1/principal \
@@ -434,6 +507,12 @@ Current coverage:
 - `tests/unit/test_source_slug.py` — slug normalisation, uniqueness, and length.
 - `tests/unit/test_url_safety.py` — SSRF acceptance/rejection, DNS re-checks,
   and development allowlist escape hatches.
+- `tests/unit/test_signature_verifier.py` — generic, GitHub, and Stripe
+  signatures, timestamp tolerance, tampering, and malformed headers.
+- `tests/unit/test_provider_adapters.py` — normalisation of generic, GitHub,
+  and Stripe metadata and timestamps.
+- `tests/unit/test_idempotency_service.py` — key precedence, hashing, Redis
+  `SET NX EX`, and fail-open behaviour.
 - `tests/integration/test_health.py` — liveness, readiness `200`/`503`,
   `X-Request-ID` echo, and request IDs on HTTP/unhandled errors.
 - `tests/integration/test_tenancy.py` — principal resolution, `401` for
@@ -446,6 +525,11 @@ Current coverage:
 - `tests/integration/test_destinations_api.py` — SSRF rejection, header
   encryption with names-only responses, `org_id` rejection, ETag updates,
   unsafe URL rejection on patch, soft delete, cross-org `404`, and roles.
+- `tests/integration/test_webhook_ingestion.py` — valid/invalid/expired
+  signatures, malformed JSON `400`, non-JSON `415`, oversize `413`, provider
+  adapters, duplicate IDs, `org_id` isolation through the source lookup, secret
+  rotation, atomic event/audit rollback, and 100 concurrent duplicates creating
+  one row.
 
 ---
 
@@ -454,19 +538,19 @@ Current coverage:
 ```text
 hocwacht/
   api/            # dependencies, authentication, versioned routers/endpoints
-  core/           # config, logging, request context, security, policy, encryption, SSRF, ETag, exceptions
+  core/           # config, logging, request context, security, policy, encryption, signatures, SSRF, ETag, exceptions
   db/             # SQLAlchemy base, metadata, mixins, engine/session factory
-  models/         # organizations, users, API keys, audit logs, sources, destinations
+  models/         # organizations, users, API keys, audit logs, sources, destinations, events
   repositories/   # tenant-scoped database queries
   schemas/        # request/response models
-  services/       # audit, tenancy, sources, destinations
+  services/       # audit, tenancy, sources, destinations, ingestion
   utils/          # shared time and helper modules
   workers/        # Celery application (placeholder tasks)
   main.py         # create_app(), lifespan, entrypoint
-alembic/          # migrations (000001_tenancy, 000002_sources_destinations)
+alembic/          # migrations (000001_tenancy, 000002_sources_destinations, 000003_events)
 database/         # SQL schema and seeds
 docs/             # OpenAPI spec, Swagger UI page, ERD
-scripts/          # bootstrap_org.py, export_openapi.py
+scripts/          # bootstrap_org.py, export_openapi.py, smoke_feature3.py, smoke_feature4.py
 tests/            # unit and integration tests
 .github/workflows/ci.yml
 Dockerfile
@@ -488,6 +572,10 @@ and the Alembic migrations in `alembic/versions/`. Current migrations:
   Both have `version integer NOT NULL DEFAULT 1` for optimistic concurrency and
   `deleted_at` for soft deletion. `sources.signing_secret_encrypted` and
   `destinations.headers_encrypted` hold AES-GCM ciphertexts, never plaintext.
+- `alembic/versions/000003_events.py` — `events` plus
+  `sources.max_payload_bytes`. Events carry the provider metadata, normalised
+  `payload` (JSONB), the exact `raw_body` (bytea), a `status` of `received`,
+  and a unique `(org_id, source_id, idempotency_key)` index.
 
 Useful commands:
 
@@ -499,8 +587,8 @@ HOCWACHT_DATABASE_URL=... .venv/bin/alembic upgrade head --sql > schema.sql
 docker compose exec -T postgres pg_dump -U postgres -d hocwacht --schema-only > schema.sql
 ```
 
-ERD (currently shows the tenancy tables; sources and destinations are described
-above and in `docs/openapi.json`):
+ERD (currently shows the tenancy tables; sources, destinations, and events are
+described above and in `docs/openapi.json`):
 
 ![Hocwacht ERD](docs/hocwacht_ERD.svg)
 
@@ -508,6 +596,6 @@ above and in `docs/openapi.json`):
 
 ## Not built yet
 
-The package skeleton contains modules for webhook ingestion, routing, delivery,
-retries, and replay, but they are empty placeholders. They will be documented
-here as each feature lands.
+The package skeleton still contains modules for routing, delivery, retries, and
+replay, but they are empty placeholders. They will be documented here as each
+feature lands.

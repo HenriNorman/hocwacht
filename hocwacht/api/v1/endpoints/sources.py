@@ -62,6 +62,7 @@ async def create_source(
         description=payload.description,
         existing_slugs=existing_slugs,
         encryption=encryption,
+        max_payload_bytes=payload.max_payload_bytes,
     )
     source_repo.add(session, source)
     await session.flush()
@@ -157,6 +158,14 @@ async def update_source(
         values["name"] = payload.name
     if "description" in supplied:
         values["description"] = payload.description
+    if "max_payload_bytes" in supplied:
+        if payload.max_payload_bytes is None:
+            raise HocwachtError(
+                "max_payload_bytes must not be null",
+                code="validation_error",
+                status_code=422,
+            )
+        values["max_payload_bytes"] = payload.max_payload_bytes
 
     changed = await source_repo.update_with_version(
         session,

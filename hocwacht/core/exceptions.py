@@ -81,6 +81,29 @@ class UnsafeDestinationUrlError(HocwachtError):
         )
 
 
+class PayloadTooLargeError(HocwachtError):
+    def __init__(
+        self, message: str = "Request payload is too large", **kwargs: Any
+    ) -> None:
+        super().__init__(message, code="payload_too_large", status_code=413, **kwargs)
+
+
+class UnsupportedMediaTypeError(HocwachtError):
+    def __init__(
+        self, message: str = "Content-Type must be application/json", **kwargs: Any
+    ) -> None:
+        super().__init__(
+            message, code="unsupported_media_type", status_code=415, **kwargs
+        )
+
+
+class InvalidWebhookPayloadError(HocwachtError):
+    def __init__(
+        self, message: str = "Request body must be valid JSON", **kwargs: Any
+    ) -> None:
+        super().__init__(message, code="invalid_payload", status_code=400, **kwargs)
+
+
 def _error_payload(request: Request, detail: Any, code: str) -> dict[str, Any]:
     return {
         "detail": detail,

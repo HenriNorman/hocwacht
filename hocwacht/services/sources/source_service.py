@@ -51,6 +51,7 @@ def create_source(
     description: str | None,
     existing_slugs: set[str],
     encryption: EncryptionService,
+    max_payload_bytes: int,
 ) -> tuple[Source, str]:
     """Build a source and its one-time plaintext signing secret."""
     raw_secret = generate_signing_secret()
@@ -60,6 +61,7 @@ def create_source(
         slug=unique_slug(name, existing_slugs),
         description=description,
         signing_secret_encrypted=encryption.encrypt(raw_secret, aad=SOURCE_SECRET_AAD),
+        max_payload_bytes=max_payload_bytes,
     )
     return source, raw_secret
 

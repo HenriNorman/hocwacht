@@ -5,9 +5,19 @@ from __future__ import annotations
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import DateTime, ForeignKey, Index, String, Text, UniqueConstraint
+from sqlalchemy import (
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    text,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
+from hocwacht.core.limits import DEFAULT_MAX_PAYLOAD_BYTES
 from hocwacht.db.base import Base
 from hocwacht.db.mixins import (
     TimestampMixin,
@@ -39,6 +49,12 @@ class Source(Base, UUIDPrimaryKeyMixin, TimestampMixin, VersionMixin):
     slug: Mapped[str] = mapped_column(String(100), nullable=False)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     signing_secret_encrypted: Mapped[str] = mapped_column(Text, nullable=False)
+    max_payload_bytes: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=DEFAULT_MAX_PAYLOAD_BYTES,
+        server_default=text(str(DEFAULT_MAX_PAYLOAD_BYTES)),
+    )
     deleted_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )

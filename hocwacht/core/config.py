@@ -68,6 +68,9 @@ class Settings(BaseSettings):
     ssrf_allow_private_targets: bool = False
     ssrf_allow_hosts: str = ""
 
+    # Webhook ingestion ---------------------------------------------------
+    webhook_timestamp_tolerance_seconds: int = Field(default=300, ge=1, le=86_400)
+
     # Operational behaviour ----------------------------------------------
     readiness_timeout_seconds: float = Field(default=3.0, gt=0)
     shutdown_timeout_seconds: float = Field(default=30.0, gt=0)

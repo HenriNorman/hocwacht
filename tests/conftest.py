@@ -103,8 +103,8 @@ def _truncate(engine: Engine) -> None:
     with engine.begin() as connection:
         connection.execute(
             text(
-                "TRUNCATE TABLE audit_logs, api_keys, destinations, sources, "
-                "users, organizations RESTART IDENTITY CASCADE"
+                "TRUNCATE TABLE audit_logs, api_keys, destinations, events, "
+                "sources, users, organizations RESTART IDENTITY CASCADE"
             )
         )
 
@@ -115,6 +115,31 @@ def clean_db(db_engine: Engine) -> Iterator[None]:
     _truncate(db_engine)
     yield
     _truncate(db_engine)
+
+
+@pytest.fixture
+def clean_redis(test_settings: Settings) -> Iterator[None]:
+    """Flush the test Redis database when it is reachable.
+
+    Ingestion treats Redis as a fast path, so tests must still run when Redis
+    is unavailable; the database unique index provides correctness.
+    """
+    import redis as redis_sync
+
+    client = redis_sync.Redis.from_url(test_settings.redis_url)
+    try:
+        try:
+            client.flushdb()
+        except redis_sync.exceptions.RedisError:
+            yield
+            return
+        yield
+        try:
+            client.flushdb()
+        except redis_sync.exceptions.RedisError:
+            pass
+    finally:
+        client.close()
 
 
 @pytest.fixture

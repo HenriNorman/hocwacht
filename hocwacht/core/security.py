@@ -42,6 +42,7 @@ class ActorType(StrEnum):
     API_KEY = "api_key"
     USER = "user"
     SYSTEM = "system"
+    SOURCE = "source"
 
 
 @dataclass(frozen=True, slots=True)

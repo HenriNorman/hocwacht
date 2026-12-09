@@ -1,0 +1,216 @@
+"""Webhook ingestion endpoint.
+
+Authentication here is the source signature, not a bearer API key.  The source
+ID in the path determines the organization, so a client can never inject an
+event into another tenant by supplying an ``org_id``.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+from uuid import UUID
+
+from fastapi import APIRouter, Request, Response, status
+from sqlalchemy.exc import IntegrityError
+
+from hocwacht.api.deps import (
+    AppSettings,
+    DbSession,
+    EncryptionDep,
+    RedisClient,
+)
+from hocwacht.core.exceptions import (
+    InvalidWebhookPayloadError,
+    NotFoundError,
+    PayloadTooLargeError,
+    UnsupportedMediaTypeError,
+)
+from hocwacht.core.request_context import get_request_id
+from hocwacht.core.signatures import verify_signature
+from hocwacht.models.event import Event
+from hocwacht.repositories import event_repo, source_repo
+from hocwacht.schemas.event import WebhookAccepted
+from hocwacht.services.audit import audit_service
+from hocwacht.services.audit.audit_service import AuditAction
+from hocwacht.services.ingestion import idempotency, providers
+from hocwacht.services.sources import source_service
+
+router = APIRouter(prefix="/webhooks", tags=["webhooks"])
+
+
+@router.post(
+    "/{source_id}",
+    status_code=status.HTTP_202_ACCEPTED,
+    response_model=WebhookAccepted,
+    summary="Receive a signed webhook",
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {
+                "application/json": {
+                    "schema": {"type": "object", "additionalProperties": True}
+                }
+            },
+        }
+    },
+    responses={
+        200: {
+            "model": WebhookAccepted,
+            "description": "Duplicate webhook; the original event ID is returned.",
+        },
+        400: {"description": "Malformed JSON payload."},
+        401: {"description": "Invalid signature or expired timestamp."},
+        413: {"description": "Payload exceeds the source limit."},
+        415: {"description": "Content-Type is not JSON."},
+    },
+)
+async def receive_webhook(
+    source_id: UUID,
+    request: Request,
+    session: DbSession,
+    redis: RedisClient,
+    settings: AppSettings,
+    encryption: EncryptionDep,
+    response: Response,
+) -> WebhookAccepted:
+    """Verify, normalise, deduplicate, and durably store a webhook event.
+
+    A new event returns ``202`` with ``status: accepted``.  A duplicate returns
+    ``200`` with ``status: duplicate`` and the original event ID.
+    """
+    source = await source_repo.get_active(session, source_id)
+    if source is None:
+        raise NotFoundError("Source not found")
+
+    org_id = source.org_id
+    event_source_id = source.id
+    secret = source_service.decrypt_signing_secret(source, encryption)
+
+    raw_body = await _read_body(request, source.max_payload_bytes)
+    verified = verify_signature(
+        raw_body,
+        request.headers,
+        secret,
+        settings.webhook_timestamp_tolerance_seconds,
+    )
+
+    if not _is_json_content_type(request.headers.get("content-type")):
+        raise UnsupportedMediaTypeError()
+
+    payload = _parse_json(raw_body)
+    normalized = providers.normalize_event(
+        verified.provider,
+        raw_body=raw_body,
+        headers=request.headers,
+        payload=payload,
+    )
+    idempotency_key = idempotency.build_idempotency_key(
+        provider_event_id=normalized.external_event_id,
+        explicit_key=request.headers.get("idempotency-key"),
+        raw_body=raw_body,
+    )
+
+    claimed = await idempotency.claim_event(
+        redis,
+        org_id=org_id,
+        source_id=event_source_id,
+        key=idempotency_key,
+    )
+    if not claimed:
+        existing = await event_repo.get_by_idempotency_key(
+            session, org_id, event_source_id, idempotency_key
+        )
+        if existing is not None:
+            response.status_code = status.HTTP_200_OK
+            return WebhookAccepted(event_id=existing.id, status="duplicate")
+
+    event = Event(
+        org_id=org_id,
+        source_id=event_source_id,
+        provider=normalized.provider.value,
+        external_event_id=normalized.external_event_id,
+        event_type=normalized.event_type,
+        occurred_at=normalized.occurred_at,
+        idempotency_key=idempotency_key,
+        payload=normalized.payload,
+        raw_body=raw_body,
+        status="received",
+    )
+
+    try:
+        event_repo.add(session, event)
+        await session.flush()
+        audit_service.record_source(
+            session,
+            org_id=org_id,
+            source_id=event_source_id,
+            action=AuditAction.EVENT_RECEIVED,
+            resource_type="event",
+            resource_id=event.id,
+            metadata={
+                "event_type": event.event_type,
+                "provider": event.provider,
+                "external_event_id": event.external_event_id,
+            },
+            request_id=get_request_id(),
+        )
+        await session.commit()
+    except IntegrityError:
+        # The database unique index is the final authority.  Another request
+        # inserted the same event between our lookup and this insert.
+        await session.rollback()
+        existing = await event_repo.get_by_idempotency_key(
+            session, org_id, event_source_id, idempotency_key
+        )
+        if existing is None:
+            raise
+        response.status_code = status.HTTP_200_OK
+        return WebhookAccepted(event_id=existing.id, status="duplicate")
+    except Exception:
+        await idempotency.release_event(
+            redis, org_id=org_id, source_id=event_source_id, key=idempotency_key
+        )
+        raise
+
+    return WebhookAccepted(event_id=event.id, status="accepted")
+
+
+async def _read_body(request: Request, limit: int) -> bytes:
+    """Read at most ``limit`` bytes, rejecting a declared or actual oversize."""
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            if int(declared) > limit:
+                raise PayloadTooLargeError()
+        except ValueError:
+            pass
+
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > limit:
+            raise PayloadTooLargeError()
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _is_json_content_type(content_type: str | None) -> bool:
+    if not content_type:
+        return False
+    media_type = content_type.split(";", 1)[0].strip().lower()
+    return media_type == "application/json" or (
+        media_type.startswith("application/") and media_type.endswith("+json")
+    )
+
+
+def _parse_json(raw_body: bytes) -> Any:
+    try:
+        return json.loads(raw_body, parse_constant=_reject_constant)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise InvalidWebhookPayloadError() from exc
+
+
+def _reject_constant(value: str) -> Any:
+    raise ValueError(f"Invalid JSON constant: {value}")

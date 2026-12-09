@@ -24,6 +24,20 @@ async def get_for_org(
     )
 
 
+async def get_active(session: AsyncSession, source_id: UUID) -> Source | None:
+    """Load an active source by ID.
+
+    The source row is what determines the organization during webhook
+    ingestion; the caller must never accept an ``org_id`` from the request.
+    """
+    return await session.scalar(
+        select(Source).where(
+            Source.id == source_id,
+            Source.deleted_at.is_(None),
+        )
+    )
+
+
 async def list_for_org(session: AsyncSession, org_id: UUID) -> list[Source]:
     result = await session.scalars(
         select(Source)

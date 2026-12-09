@@ -14,6 +14,7 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from hocwacht.core.context import Principal
+from hocwacht.core.security import ActorType
 from hocwacht.models.audit_log import AuditLog
 from hocwacht.repositories import audit_log_repo
 
@@ -30,6 +31,7 @@ class AuditAction(StrEnum):
     DESTINATION_CREATED = "destination.created"
     DESTINATION_UPDATED = "destination.updated"
     DESTINATION_DELETED = "destination.deleted"
+    EVENT_RECEIVED = "event.received"
 
 
 def record(
@@ -50,6 +52,35 @@ def record(
         resource_type=resource_type,
         resource_id=str(resource_id) if resource_id is not None else None,
         request_id=ctx.request_id or None,
+        event_metadata=dict(metadata or {}),
+    )
+    return audit_log_repo.add(session, entry)
+
+
+def record_source(
+    session: AsyncSession,
+    *,
+    org_id: UUID,
+    source_id: UUID,
+    action: AuditAction | str,
+    resource_type: str,
+    resource_id: UUID | str | None = None,
+    metadata: dict[str, Any] | None = None,
+    request_id: str | None = None,
+) -> AuditLog:
+    """Add an audit row for an action performed by a webhook source.
+
+    Webhook ingestion has no API key or user principal; the source itself is
+    the authenticated actor.
+    """
+    entry = AuditLog(
+        org_id=org_id,
+        actor_type=ActorType.SOURCE.value,
+        actor_id=source_id,
+        action=action.value if isinstance(action, AuditAction) else action,
+        resource_type=resource_type,
+        resource_id=str(resource_id) if resource_id is not None else None,
+        request_id=request_id or None,
         event_metadata=dict(metadata or {}),
     )
     return audit_log_repo.add(session, entry)
