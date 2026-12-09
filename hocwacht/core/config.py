@@ -8,6 +8,8 @@ process before the application starts serving traffic.
 
 from __future__ import annotations
 
+import base64
+import binascii
 from functools import lru_cache
 
 from pydantic import Field, SecretStr, ValidationError, field_validator
@@ -57,9 +59,39 @@ class Settings(BaseSettings):
     s3_bucket_payloads: str = Field(..., min_length=1)
     s3_region: str = "us-east-1"
 
+    # Encryption ----------------------------------------------------------
+    # Base64-encoded 32-byte key used for AES-GCM at rest.
+    encryption_key: SecretStr = Field(..., min_length=44)
+
+    # Destination SSRF policy ---------------------------------------------
+    # Local development can opt in to private targets or name an allowlist.
+    ssrf_allow_private_targets: bool = False
+    ssrf_allow_hosts: str = ""
+
     # Operational behaviour ----------------------------------------------
     readiness_timeout_seconds: float = Field(default=3.0, gt=0)
     shutdown_timeout_seconds: float = Field(default=30.0, gt=0)
+
+    @field_validator("encryption_key")
+    @classmethod
+    def _validate_encryption_key(cls, value: SecretStr) -> SecretStr:
+        raw = value.get_secret_value().strip()
+        try:
+            decoded = base64.b64decode(raw, validate=True)
+        except (binascii.Error, ValueError):
+            raise ValueError("HOCWACHT_ENCRYPTION_KEY must be valid base64") from None
+        if len(decoded) != 32:
+            raise ValueError("HOCWACHT_ENCRYPTION_KEY must decode to exactly 32 bytes")
+        return value
+
+    @property
+    def ssrf_allow_host_set(self) -> frozenset[str]:
+        """Return the lowercase hostnames/IPs explicitly allowed for SSRF."""
+        return frozenset(
+            host.strip().lower()
+            for host in self.ssrf_allow_hosts.split(",")
+            if host.strip()
+        )
 
     @field_validator("log_level")
     @classmethod

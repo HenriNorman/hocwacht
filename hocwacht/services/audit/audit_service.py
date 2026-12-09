@@ -23,6 +23,13 @@ class AuditAction(StrEnum):
     USER_CREATED = "user.create"
     API_KEY_CREATED = "api_key.create"
     API_KEY_REVOKED = "api_key.revoke"
+    SOURCE_CREATED = "source.created"
+    SOURCE_UPDATED = "source.updated"
+    SOURCE_SECRET_ROTATED = "source.secret_rotated"
+    SOURCE_DELETED = "source.deleted"
+    DESTINATION_CREATED = "destination.created"
+    DESTINATION_UPDATED = "destination.updated"
+    DESTINATION_DELETED = "destination.deleted"
 
 
 def record(

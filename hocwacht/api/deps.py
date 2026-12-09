@@ -11,6 +11,7 @@ from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from hocwacht.core.config import Settings
+from hocwacht.core.encryption import EncryptionService, encryption_service_for_key
 from hocwacht.core.exceptions import HocwachtError
 
 _DEPENDENCY_UNAVAILABLE = "A required application dependency is not available"
@@ -68,11 +69,17 @@ def get_s3_client(request: Request) -> BaseClient:
     return client
 
 
+def get_encryption_service(settings: AppSettings) -> EncryptionService:
+    """Return an AES-GCM service bound to the configured key."""
+    return encryption_service_for_key(settings.encryption_key.get_secret_value())
+
+
 # Convenient annotated aliases for endpoint signatures.
 DbSession = Annotated[AsyncSession, Depends(get_db_session)]
 RedisClient = Annotated[Redis, Depends(get_redis_client)]
 S3Client = Annotated[BaseClient, Depends(get_s3_client)]
 AppSettings = Annotated[Settings, Depends(get_app_settings)]
+EncryptionDep = Annotated[EncryptionService, Depends(get_encryption_service)]
 
 # Backwards-friendly aliases used by earlier feature skeletons.
 get_db = get_db_session

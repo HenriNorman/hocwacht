@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict aDdcQudVml5PE8j7HJApwjP7HVEm2AmODRHOwUboeSpFPsTxxyVb1hfeyTLBFlu
+\restrict hv13mMlwDUX4q92Ho02NroGL2ndzUhDdTOUqbvji4fpAI0NeyebZ4gazamGJvix
 
 -- Dumped from database version 16.15
 -- Dumped by pg_dump version 16.15
@@ -76,6 +76,30 @@ CREATE TABLE public.audit_logs (
 ALTER TABLE public.audit_logs OWNER TO postgres;
 
 --
+-- Name: destinations; Type: TABLE; Schema: public; Owner: postgres
+--
+
+CREATE TABLE public.destinations (
+    id uuid NOT NULL,
+    org_id uuid NOT NULL,
+    name character varying(255) NOT NULL,
+    url character varying(2048) NOT NULL,
+    method character varying(10) DEFAULT 'POST'::character varying NOT NULL,
+    timeout_seconds integer DEFAULT 10 NOT NULL,
+    retry_policy character varying(32) DEFAULT 'exponential'::character varying NOT NULL,
+    max_attempts integer DEFAULT 5 NOT NULL,
+    rate_limit_per_minute integer,
+    headers_encrypted text,
+    version integer DEFAULT 1 NOT NULL,
+    deleted_at timestamp with time zone,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+ALTER TABLE public.destinations OWNER TO postgres;
+
+--
 -- Name: organizations; Type: TABLE; Schema: public; Owner: postgres
 --
 
@@ -90,6 +114,26 @@ CREATE TABLE public.organizations (
 
 
 ALTER TABLE public.organizations OWNER TO postgres;
+
+--
+-- Name: sources; Type: TABLE; Schema: public; Owner: postgres
+--
+
+CREATE TABLE public.sources (
+    id uuid NOT NULL,
+    org_id uuid NOT NULL,
+    name character varying(255) NOT NULL,
+    slug character varying(100) NOT NULL,
+    description text,
+    signing_secret_encrypted text NOT NULL,
+    version integer DEFAULT 1 NOT NULL,
+    deleted_at timestamp with time zone,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+ALTER TABLE public.sources OWNER TO postgres;
 
 --
 -- Name: users; Type: TABLE; Schema: public; Owner: postgres
@@ -135,11 +179,27 @@ ALTER TABLE ONLY public.audit_logs
 
 
 --
+-- Name: destinations pk_destinations; Type: CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.destinations
+    ADD CONSTRAINT pk_destinations PRIMARY KEY (id);
+
+
+--
 -- Name: organizations pk_organizations; Type: CONSTRAINT; Schema: public; Owner: postgres
 --
 
 ALTER TABLE ONLY public.organizations
     ADD CONSTRAINT pk_organizations PRIMARY KEY (id);
+
+
+--
+-- Name: sources pk_sources; Type: CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.sources
+    ADD CONSTRAINT pk_sources PRIMARY KEY (id);
 
 
 --
@@ -164,6 +224,14 @@ ALTER TABLE ONLY public.api_keys
 
 ALTER TABLE ONLY public.organizations
     ADD CONSTRAINT uq_organizations_slug UNIQUE (slug);
+
+
+--
+-- Name: sources uq_sources_org_id_slug; Type: CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.sources
+    ADD CONSTRAINT uq_sources_org_id_slug UNIQUE (org_id, slug);
 
 
 --
@@ -193,6 +261,34 @@ CREATE INDEX ix_api_keys_user_id ON public.api_keys USING btree (user_id);
 --
 
 CREATE INDEX ix_audit_logs_org_id_created_at ON public.audit_logs USING btree (org_id, created_at);
+
+
+--
+-- Name: ix_destinations_org_id; Type: INDEX; Schema: public; Owner: postgres
+--
+
+CREATE INDEX ix_destinations_org_id ON public.destinations USING btree (org_id);
+
+
+--
+-- Name: ix_destinations_org_id_deleted_at; Type: INDEX; Schema: public; Owner: postgres
+--
+
+CREATE INDEX ix_destinations_org_id_deleted_at ON public.destinations USING btree (org_id, deleted_at);
+
+
+--
+-- Name: ix_sources_org_id; Type: INDEX; Schema: public; Owner: postgres
+--
+
+CREATE INDEX ix_sources_org_id ON public.sources USING btree (org_id);
+
+
+--
+-- Name: ix_sources_org_id_deleted_at; Type: INDEX; Schema: public; Owner: postgres
+--
+
+CREATE INDEX ix_sources_org_id_deleted_at ON public.sources USING btree (org_id, deleted_at);
 
 
 --
@@ -227,6 +323,22 @@ ALTER TABLE ONLY public.audit_logs
 
 
 --
+-- Name: destinations fk_destinations_org_id_organizations; Type: FK CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.destinations
+    ADD CONSTRAINT fk_destinations_org_id_organizations FOREIGN KEY (org_id) REFERENCES public.organizations(id) ON DELETE CASCADE;
+
+
+--
+-- Name: sources fk_sources_org_id_organizations; Type: FK CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.sources
+    ADD CONSTRAINT fk_sources_org_id_organizations FOREIGN KEY (org_id) REFERENCES public.organizations(id) ON DELETE CASCADE;
+
+
+--
 -- Name: users fk_users_org_id_organizations; Type: FK CONSTRAINT; Schema: public; Owner: postgres
 --
 
@@ -238,5 +350,5 @@ ALTER TABLE ONLY public.users
 -- PostgreSQL database dump complete
 --
 
-\unrestrict aDdcQudVml5PE8j7HJApwjP7HVEm2AmODRHOwUboeSpFPsTxxyVb1hfeyTLBFlu
+\unrestrict hv13mMlwDUX4q92Ho02NroGL2ndzUhDdTOUqbvji4fpAI0NeyebZ4gazamGJvix
 

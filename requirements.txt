@@ -11,3 +11,4 @@ flower>=2.0
 pydantic>=2.7
 pydantic-settings>=2.2
 structlog>=24.1
+cryptography>=42

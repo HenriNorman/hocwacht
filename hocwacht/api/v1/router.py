@@ -4,8 +4,15 @@ from __future__ import annotations
 
 from fastapi import APIRouter
 
-from hocwacht.api.v1.endpoints import api_keys, principal
+from hocwacht.api.v1.endpoints import (
+    api_keys,
+    destinations,
+    principal,
+    sources,
+)
 
 router = APIRouter()
 router.include_router(principal.router)
 router.include_router(api_keys.router)
+router.include_router(sources.router)
+router.include_router(destinations.router)

@@ -25,6 +25,10 @@ TEST_DATABASE_URL = os.environ.get(
 # Set required settings before any hocwacht module reads configuration.
 os.environ["HOCWACHT_DATABASE_URL"] = TEST_DATABASE_URL
 os.environ.setdefault("HOCWACHT_SECRET_KEY", "test-secret-key")
+os.environ.setdefault(
+    "HOCWACHT_ENCRYPTION_KEY",
+    "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+)
 os.environ.setdefault("HOCWACHT_REDIS_URL", "redis://localhost:6379/15")
 os.environ.setdefault("HOCWACHT_S3_ENDPOINT_URL", "http://localhost:9000")
 os.environ.setdefault("HOCWACHT_S3_ACCESS_KEY", "test")
@@ -99,8 +103,8 @@ def _truncate(engine: Engine) -> None:
     with engine.begin() as connection:
         connection.execute(
             text(
-                "TRUNCATE TABLE audit_logs, api_keys, users, organizations "
-                "RESTART IDENTITY CASCADE"
+                "TRUNCATE TABLE audit_logs, api_keys, destinations, sources, "
+                "users, organizations RESTART IDENTITY CASCADE"
             )
         )
 
@@ -130,6 +134,7 @@ def test_settings() -> Settings:
         environment="test",
         debug=False,
         secret_key="test-secret-key",
+        encryption_key="MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
         log_level="WARNING",
         log_json=False,
         database_url=TEST_DATABASE_URL,

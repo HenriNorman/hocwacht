@@ -8,7 +8,16 @@ from __future__ import annotations
 
 from hocwacht.models.api_key import ApiKey
 from hocwacht.models.audit_log import AuditLog
+from hocwacht.models.destination import Destination
 from hocwacht.models.organization import Organization
+from hocwacht.models.source import Source
 from hocwacht.models.user import User
 
-__all__ = ["ApiKey", "AuditLog", "Organization", "User"]
+__all__ = [
+    "ApiKey",
+    "AuditLog",
+    "Destination",
+    "Organization",
+    "Source",
+    "User",
+]

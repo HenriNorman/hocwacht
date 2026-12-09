@@ -151,6 +151,28 @@ jobs:
           assert body["actor_type"] == "api_key"
           '
 
+      - name: Verify sources, destinations, ETags, and SSRF policy
+        run: |
+          set -euo pipefail
+          key=$(docker compose exec -T api python scripts/bootstrap_org.py \
+            --org-name "CI Feature 3" \
+            --org-slug ci-feature3 \
+            --email ci-feature3@smoke.test \
+            | awk '/^API key:/ { print $3 }')
+          test -n "$key"
+
+          python3 scripts/smoke_feature3.py "$key"
+
+          actions=$(docker compose exec -T postgres psql -U postgres -d hocwacht \
+            -tAc "SELECT action FROM audit_logs WHERE org_id = (SELECT id FROM organizations WHERE slug = 'ci-feature3') ORDER BY action")
+          echo "audit actions:"
+          echo "$actions"
+          for expected in \
+            source.created source.updated source.secret_rotated source.deleted \
+            destination.created destination.updated destination.deleted; do
+            echo "$actions" | grep -qx "$expected"
+          done
+
       - name: Readiness reflects a dependency outage while liveness stays green
         run: |
           set -euo pipefail

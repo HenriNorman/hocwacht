@@ -89,6 +89,69 @@ A key's scopes default to every permission of its user's role and can never
 exceed it. Revoking a key belonging to another organization returns `404`, not
 `403`, so its existence is not confirmed.
 
+### Feature 3 — Sources and destinations
+
+Users can register webhook **sources** and delivery **destinations**. Source
+signing secrets and destination header values are encrypted at rest with
+AES-256-GCM. Destination URLs are checked against an SSRF policy. Every update
+is protected by optimistic concurrency, with the resource version exposed as
+the ETag.
+
+- **Schema** (`alembic/versions/000002_sources_destinations.py`): `sources` and
+  `destinations`, both scoped to an organization and both carrying
+  `version integer NOT NULL DEFAULT 1`. Deleting sets `deleted_at` and bumps
+  the version; rows stay for audit and delivery history.
+- **Sources** (`hocwacht/services/sources/source_service.py`): the server
+  generates the signing secret with `secrets.token_urlsafe(32)`. It is returned
+  exactly once, at creation or rotation, and only its ciphertext is stored.
+  `slug` is derived from the name, immutable, and unique per organization
+  (collisions become `-2`, `-3`, ...). The UUID `id` is the stable machine
+  identifier for ingestion URLs.
+- **Destinations** (`hocwacht/services/destinations/destination_service.py`):
+  accept `url`, `method` (`POST`/`PUT`/`PATCH`), `timeout_seconds`,
+  `retry_policy` (`none`/`fixed`/`exponential`), `max_attempts`,
+  `rate_limit_per_minute`, and an optional header map. Header values are
+  encrypted as one JSON object; API responses expose only sorted
+  `header_names`, never values or ciphertext.
+- **SSRF policy** (`hocwacht/core/url_safety.py`): URLs must use HTTP(S), have
+  no embedded credentials, and resolve only to globally routable addresses.
+  Loopback, private, link-local, shared/CGNAT, reserved, multicast, IPv4-mapped
+  IPv6, and cloud-metadata addresses are rejected. DNS is resolved during
+  validation and every resolved address is checked. Local development can opt
+  out with `HOCWACHT_SSRF_ALLOW_PRIVATE_TARGETS=true` or name specific hosts in
+  `HOCWACHT_SSRF_ALLOW_HOSTS`.
+- **Encryption** (`hocwacht/core/encryption.py`): AES-256-GCM with a random
+  12-byte nonce. Ciphertexts are serialised as
+  `v1:<urlsafe-base64(nonce||ciphertext||tag)>`; the `v1:` prefix leaves room
+  for future key versions. The key comes from the required
+  `HOCWACHT_ENCRYPTION_KEY` setting (base64-encoded 32 bytes). Associated data
+  separates source secrets from destination headers, so a ciphertext cannot be
+  moved between fields.
+- **Optimistic concurrency** (`hocwacht/core/etag.py`): `GET` responses return
+  `ETag: "<version>"`. `PATCH` requires `If-Match`; a missing header is `428`,
+  a stale version is `412`, and a malformed value is `400`. The update itself is
+  a single `UPDATE ... WHERE org_id = ? AND id = ? AND version = ?` that also
+  increments `version`; zero affected rows means `412`.
+- **Tenant isolation**: `org_id` always comes from the authenticated principal
+  and is rejected as an input field. Cross-organization access returns `404`.
+- **Audit**: `source.created`, `source.updated`, `source.secret_rotated`,
+  `source.deleted`, `destination.created`, `destination.updated`, and
+  `destination.deleted` are written in the same transaction as the change.
+
+Source and destination permissions:
+
+| Operation | Permission |
+| --- | --- |
+| List/get sources or destinations | `read` |
+| Create/update a source, rotate its secret | `sources:manage` |
+| Create/update a destination | `destinations:manage` |
+| Delete a source or destination | `config:delete` |
+
+Secret rotation replaces the stored secret immediately; the previous secret
+stops being valid as soon as the new one is issued. This is the simplest safe
+default. If zero-downtime rotation is needed later, keep the previous
+ciphertext in a short overlap window.
+
 ### Continuous integration
 
 `.github/workflows/ci.yml` runs on every push and pull request:
@@ -97,7 +160,7 @@ exceed it. Revoking a key belonging to another organization returns `404`, not
 | --- | --- |
 | `lint` | Ruff check + format check over `hocwacht`, `tests`, `alembic`, and `scripts` (pinned version for local/CI parity). |
 | `test` | Pytest on Python 3.14 against a PostgreSQL 16 service; the test database is created and migrated automatically. |
-| `docker-smoke` | Builds the Compose stack, waits for `/health`, asserts `/health/ready` is `200`, verifies `X-Request-ID` echo, bootstraps a tenant and resolves it via `/v1/principal`, and asserts readiness flips to `503` (liveness stays `200`) while Redis is stopped. |
+| `docker-smoke` | Builds the Compose stack, waits for `/health`, asserts `/health/ready` is `200`, verifies `X-Request-ID` echo, bootstraps a tenant and resolves it via `/v1/principal`, runs `scripts/smoke_feature3.py` (source secret-once, ETag `428`/`412`, destination SSRF rejection, header redaction, soft delete, audit rows), and asserts readiness flips to `503` (liveness stays `200`) while Redis is stopped. |
 
 ---
 
@@ -213,13 +276,16 @@ All application settings use the `HOCWACHT_` prefix. Required variables:
 | `HOCWACHT_S3_ACCESS_KEY` | S3 access key. |
 | `HOCWACHT_S3_SECRET_KEY` | S3 secret key. |
 | `HOCWACHT_S3_BUCKET_PAYLOADS` | Bucket for stored payloads. |
+| `HOCWACHT_ENCRYPTION_KEY` | Base64-encoded 32-byte AES-256-GCM key for secrets at rest. Generate with `openssl rand -base64 32`. |
 
 Optional variables (with defaults) include `HOCWACHT_ENVIRONMENT`,
 `HOCWACHT_DEBUG`, `HOCWACHT_LOG_LEVEL`, `HOCWACHT_LOG_JSON`,
 `HOCWACHT_API_V1_PREFIX` (default `/v1`), `HOCWACHT_CELERY_BROKER_URL`,
 `HOCWACHT_CELERY_RESULT_BACKEND`, `HOCWACHT_S3_REGION`,
-`HOCWACHT_READINESS_TIMEOUT_SECONDS`, and
-`HOCWACHT_SHUTDOWN_TIMEOUT_SECONDS`. See `.env.example` for the full set.
+`HOCWACHT_READINESS_TIMEOUT_SECONDS`, `HOCWACHT_SHUTDOWN_TIMEOUT_SECONDS`,
+`HOCWACHT_SSRF_ALLOW_PRIVATE_TARGETS` (default `false`), and
+`HOCWACHT_SSRF_ALLOW_HOSTS` (comma-separated allowlist). See `.env.example`
+for the full set.
 
 Missing required values produce an immediate error such as:
 
@@ -245,6 +311,17 @@ Official Postgres image variables (`HOCWACHT_POSTGRES_DB`,
 | `POST` | `/v1/api-keys` | Create a key. Returns the raw key once in `key`; requires `keys:manage`. |
 | `GET` | `/v1/api-keys` | List the caller's organization's keys without hashes or raw values. |
 | `DELETE` | `/v1/api-keys/{key_id}` | Revoke a key in the caller's organization. Returns `204`; cross-org IDs return `404`. |
+| `POST` | `/v1/sources` | Create a source. Returns the signing secret once; requires `sources:manage`. |
+| `GET` | `/v1/sources` | List the caller's organization's sources. |
+| `GET` | `/v1/sources/{source_id}` | Get a source. Returns an `ETag` version. |
+| `PATCH` | `/v1/sources/{source_id}` | Update a source. Requires `If-Match`; `428` when missing, `412` when stale. |
+| `DELETE` | `/v1/sources/{source_id}` | Soft-delete a source. Returns `204`; requires `config:delete`. |
+| `POST` | `/v1/sources/{source_id}/rotate-secret` | Rotate the signing secret and return the new value once. |
+| `POST` | `/v1/destinations` | Create a destination after SSRF validation; requires `destinations:manage`. |
+| `GET` | `/v1/destinations` | List destinations with header names only. |
+| `GET` | `/v1/destinations/{destination_id}` | Get a destination. Returns an `ETag` version. |
+| `PATCH` | `/v1/destinations/{destination_id}` | Update a destination. Requires `If-Match`. |
+| `DELETE` | `/v1/destinations/{destination_id}` | Soft-delete a destination. Returns `204`; requires `config:delete`. |
 
 Authenticate with a bearer token:
 
@@ -252,6 +329,41 @@ Authenticate with a bearer token:
 curl http://localhost:8000/v1/principal \
   -H "Authorization: Bearer hoc_live_<prefix>_<secret>"
 ```
+
+Create a source and update it with its ETag:
+
+```bash
+curl -X POST http://localhost:8000/v1/sources \
+  -H "Authorization: Bearer $HOCWACHT_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"name": "Stripe Events", "description": "Stripe webhooks"}'
+
+curl -X PATCH http://localhost:8000/v1/sources/<source_id> \
+  -H "Authorization: Bearer $HOCWACHT_API_KEY" \
+  -H 'If-Match: "1"' \
+  -H "Content-Type: application/json" \
+  -d '{"name": "Stripe production"}'
+```
+
+Create a destination (private or loopback URLs are rejected by default):
+
+```bash
+curl -X POST http://localhost:8000/v1/destinations \
+  -H "Authorization: Bearer $HOCWACHT_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "Billing service",
+    "url": "https://example.com/hooks/hocwacht",
+    "method": "POST",
+    "retry_policy": "exponential",
+    "max_attempts": 5,
+    "headers": {"Authorization": "Bearer destination-token"}
+  }'
+```
+
+The response lists `header_names` (`["Authorization"]`) and never the header
+value. Signing secrets and destination header values are only ever visible in
+the request that creates or rotates them.
 
 Error responses include `code` and `request_id` alongside `detail`. Validation
 errors additionally include an `errors` list. Authentication failures return
@@ -317,12 +429,23 @@ Current coverage:
 - `tests/unit/test_config.py` — fail-fast configuration.
 - `tests/unit/test_security.py` — API key format, parsing, hashing, and
   constant-time verification.
+- `tests/unit/test_encryption.py` — AES-GCM round trips, nonce uniqueness,
+  tamper/AAD/wrong-key detection, version prefixes, and key validation.
+- `tests/unit/test_source_slug.py` — slug normalisation, uniqueness, and length.
+- `tests/unit/test_url_safety.py` — SSRF acceptance/rejection, DNS re-checks,
+  and development allowlist escape hatches.
 - `tests/integration/test_health.py` — liveness, readiness `200`/`503`,
   `X-Request-ID` echo, and request IDs on HTTP/unhandled errors.
 - `tests/integration/test_tenancy.py` — principal resolution, `401` for
   missing/invalid/revoked/expired keys, role and scope enforcement, raw key
   returned once and never listed or stored, cross-org `404`, create/revoke
   audit rows, atomic audit rollback, and bootstrap.
+- `tests/integration/test_sources_api.py` — secret returned once and encrypted
+  at rest, slug uniqueness, `428`/`412`/`400` If-Match handling, version bumps,
+  rotation, soft delete, cross-org `404`, and role permissions.
+- `tests/integration/test_destinations_api.py` — SSRF rejection, header
+  encryption with names-only responses, `org_id` rejection, ETag updates,
+  unsafe URL rejection on patch, soft delete, cross-org `404`, and roles.
 
 ---
 
@@ -331,16 +454,16 @@ Current coverage:
 ```text
 hocwacht/
   api/            # dependencies, authentication, versioned routers/endpoints
-  core/           # config, logging, request context, security, policy, exceptions
+  core/           # config, logging, request context, security, policy, encryption, SSRF, ETag, exceptions
   db/             # SQLAlchemy base, metadata, mixins, engine/session factory
-  models/         # organizations, users, API keys, audit logs
+  models/         # organizations, users, API keys, audit logs, sources, destinations
   repositories/   # tenant-scoped database queries
   schemas/        # request/response models
-  services/       # audit and tenancy (API key issuance, bootstrap)
+  services/       # audit, tenancy, sources, destinations
   utils/          # shared time and helper modules
   workers/        # Celery application (placeholder tasks)
   main.py         # create_app(), lifespan, entrypoint
-alembic/          # migrations (000001_tenancy)
+alembic/          # migrations (000001_tenancy, 000002_sources_destinations)
 database/         # SQL schema and seeds
 docs/             # OpenAPI spec, Swagger UI page, ERD
 scripts/          # bootstrap_org.py, export_openapi.py
@@ -357,14 +480,27 @@ requirements-dev.txt
 ## Database schema
 
 The source of truth for the schema is the SQLAlchemy models in `hocwacht/models/`
-and the Alembic migrations in `alembic/versions/`. For the current tenancy
-migration:
+and the Alembic migrations in `alembic/versions/`. Current migrations:
 
-- Migration: `alembic/versions/000001_tenancy.py`
-- Render SQL: `HOCWACHT_DATABASE_URL=... .venv/bin/alembic upgrade head --sql > tenancy.sql`
-- Dump live schema: `docker compose exec -T postgres pg_dump -U postgres -d hocwacht --schema-only > schema.sql`
+- `alembic/versions/000001_tenancy.py` — `organizations`, `users`, `api_keys`,
+  `audit_logs`.
+- `alembic/versions/000002_sources_destinations.py` — `sources`, `destinations`.
+  Both have `version integer NOT NULL DEFAULT 1` for optimistic concurrency and
+  `deleted_at` for soft deletion. `sources.signing_secret_encrypted` and
+  `destinations.headers_encrypted` hold AES-GCM ciphertexts, never plaintext.
 
-ERD (current schema):
+Useful commands:
+
+```bash
+# Render the whole schema as SQL
+HOCWACHT_DATABASE_URL=... .venv/bin/alembic upgrade head --sql > schema.sql
+
+# Dump the live schema
+docker compose exec -T postgres pg_dump -U postgres -d hocwacht --schema-only > schema.sql
+```
+
+ERD (currently shows the tenancy tables; sources and destinations are described
+above and in `docs/openapi.json`):
 
 ![Hocwacht ERD](docs/hocwacht_ERD.svg)
 

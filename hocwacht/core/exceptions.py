@@ -56,6 +56,31 @@ class PermissionDeniedError(HocwachtError):
         super().__init__(message, code="permission_denied", status_code=403, **kwargs)
 
 
+class PreconditionRequiredError(HocwachtError):
+    def __init__(
+        self, message: str = "If-Match header is required", **kwargs: Any
+    ) -> None:
+        super().__init__(
+            message, code="precondition_required", status_code=428, **kwargs
+        )
+
+
+class PreconditionFailedError(HocwachtError):
+    def __init__(
+        self, message: str = "Resource version does not match If-Match", **kwargs: Any
+    ) -> None:
+        super().__init__(message, code="precondition_failed", status_code=412, **kwargs)
+
+
+class UnsafeDestinationUrlError(HocwachtError):
+    def __init__(
+        self, message: str = "Destination URL is not allowed", **kwargs: Any
+    ) -> None:
+        super().__init__(
+            message, code="unsafe_destination_url", status_code=422, **kwargs
+        )
+
+
 def _error_payload(request: Request, detail: Any, code: str) -> dict[str, Any]:
     return {
         "detail": detail,

@@ -30,6 +30,7 @@ jobs:
       - name: Export OpenAPI spec
         env:
           HOCWACHT_SECRET_KEY: docs-export
+          HOCWACHT_ENCRYPTION_KEY: MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
           HOCWACHT_DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/hocwacht
           HOCWACHT_REDIS_URL: redis://localhost:6379/0
           HOCWACHT_S3_ENDPOINT_URL: http://localhost:9000

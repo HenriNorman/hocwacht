@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import DateTime, Uuid, func
+from sqlalchemy import DateTime, Integer, Uuid, func, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from hocwacht.utils.time import utcnow
@@ -34,4 +34,15 @@ class TimestampMixin:
         onupdate=utcnow,
         server_default=func.now(),
         nullable=False,
+    )
+
+
+class VersionMixin:
+    """Optimistic-concurrency version used as the resource ETag."""
+
+    version: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=1,
+        server_default=text("1"),
     )
