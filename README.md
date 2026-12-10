@@ -42,8 +42,10 @@ and shutdown is clean. This is the foundation for later features.
 - **Graceful shutdown**: the lifespan closes Redis, disposes the SQLAlchemy
   engine, and closes the S3 client. Uvicorn gets a 30s graceful-shutdown window,
   and Celery workers use a warm shutdown.
-- **Celery skeleton** (`hocwacht/workers/celery_app.py`): worker, beat, and
-  Flower boot with JSON serialization and no task definitions yet.
+- **Celery** (`hocwacht/workers/celery_app.py`): worker, beat, and Flower boot
+  with JSON serialization. Beat dispatches the transactional outbox and scans
+  for due retries; the worker executes deliveries with late acknowledgement and
+  warm shutdown.
 
 ### Feature 2 — Tenancy, API keys, and audit primitive
 
@@ -273,9 +275,9 @@ delivery rows and outbox records **in the same transaction** as the event.
   Mutations require `rules:manage`; reads require `read`. A rule's destination
   (and optional source) must belong to the caller's organization, otherwise the
   request returns `422` with `invalid_destination` or `invalid_source`.
-- **Delivery execution**: Feature 5 only schedules work. `execute_delivery`
-  claims a delivery by moving it to `queued`; the HTTP delivery, retries, and
-  dead-letter handling land in later features.
+- **Delivery execution**: routing writes delivery and outbox rows. The outbox
+  dispatcher enqueues `hocwacht.execute_delivery`, which is implemented in
+  Feature 6 below.
 
 Example rule:
 
@@ -293,6 +295,99 @@ Example rule:
 }
 ```
 
+### Feature 6 — Delivery execution, attempts, retries, and dead-letter
+
+The worker sends each delivery with `httpx`, records every attempt, retries
+retryable failures with backoff and jitter, and dead-letters exhausted
+deliveries.
+
+- **Schema** (`alembic/versions/000005_delivery_attempts_dead_letter.py`):
+  - `delivery_attempts` — `org_id`, `delivery_id`, `attempt_number`,
+    `request_url`, `request_method`, `response_status_code`, capped
+    `response_body`, `error_message`, `outcome`, `duration_ms`, `started_at`,
+    `finished_at`, `created_at`. A unique `(delivery_id, attempt_number)`
+    constraint keeps attempts ordered and gapless per delivery.
+  - `dead_letter_entries` — `org_id`, `delivery_id`, `reason`, `last_error`,
+    `attempts`, timestamps. One entry per delivery.
+  - `deliveries.locked_at` plus `(status, next_attempt_at)` and
+    `(status, locked_at)` indexes for the retry scanner and stale-claim
+    recovery.
+- **Retry policy** (`hocwacht/services/delivery/retry_policy.py`): pure and
+  injectable, so it is exhaustively unit-tested. `next_retry_at(...)` returns an
+  absolute UTC time or `None`:
+  - `none` never retries;
+  - `fixed` waits `base_delay`;
+  - `exponential` waits `base_delay * 2^(attempt - 1)`, capped by
+    `max_delay`;
+  - full jitter multiplies the delay by a random fraction in `[0, 1]`,
+    preventing a thundering herd. The random value and `now` are injectable for
+    deterministic tests.
+
+  Attempt numbers are one-based: the first failure is attempt `1`.
+- **Failure classification**
+  (`hocwacht/services/delivery/failure_classification.py`): a timeout,
+  connection error, `5xx`, `429`, or `408` is **retryable**. Other `4xx` and
+  redirects are **permanent**. An unparseable task payload, missing stored
+  event/destination, or undecryptable destination headers is **poison** and is
+  never retried.
+- **Executor** (`hocwacht/services/delivery/delivery_executor.py`):
+  1. Claim the row with `SELECT ... FOR UPDATE`, accepting `pending`/`queued`
+     and stale `delivering` rows whose `locked_at` is older than
+     `HOCWACHT_DELIVERY_LOCK_TIMEOUT_SECONDS`. A zero-row claim means another
+     worker owns it or it is terminal, so the task is a no-op.
+  2. Move it to `delivering` and commit the lease **before** the HTTP call.
+  3. Decrypt destination headers, send the canonical `event.payload` JSON with
+     `httpx`, disable redirects, and apply the destination timeout. Outbound
+     headers include `X-Hocwacht-Delivery-Id`, `X-Hocwacht-Event-Id`, and
+     `X-Hocwacht-Event-Type`; destination headers override defaults
+     case-insensitively.
+  4. Record the attempt and apply the outcome in a second short transaction.
+
+  Success sets `delivered` and `delivered_at` and audits
+  `delivery.succeeded`. A permanent failure sets `failed` and audits
+  `delivery.failed`; it does **not** create a dead-letter row because retrying
+  cannot help. A retryable failure sets `pending` plus `next_attempt_at` and
+  audits `delivery.retry_scheduled`. When the destination's `max_attempts` is
+  reached (or retries are disabled by a `none` policy), the delivery becomes
+  `dead_lettered`, gets a `dead_letter_entries` row, and audits
+  `delivery.dead_lettered`. Poison data skips straight to dead-letter.
+- **Response storage**: the attempt stores at most
+  `HOCWACHT_DELIVERY_RESPONSE_BODY_LIMIT_BYTES` (default `2048`) of the
+  response body. Request headers and destination authentication material are
+  never stored or logged.
+- **Retry scanner**
+  (`hocwacht/services/delivery/delivery_scheduler.py`): Beat runs
+  `hocwacht.scan_deliveries` every
+  `HOCWACHT_DELIVERY_SCAN_INTERVAL_SECONDS` (default `10`). It claims due rows
+  with `FOR UPDATE SKIP LOCKED`, so concurrent scanners cannot double-enqueue
+  the same delivery. It also reclaims stale `delivering` rows whose worker
+  lease expired. Before committing it sets `queued` and a future
+  `next_attempt_at` queue lease, which prevents an immediate duplicate enqueue
+  if the enqueued broker message is lost.
+- **Dead-letter API**: `POST /v1/dead-letter/{entry_id}/retry` resets
+  `attempts`, queues the delivery, writes a `delivery.retry:<entry_id>` outbox
+  row, deletes the dead-letter entry, and returns the delivery.
+  `DELETE /v1/dead-letter/{entry_id}` dismisses only the dead-letter entry; the
+  delivery stays `dead_lettered`.
+- **Graceful shutdown**: Celery uses late acknowledgement, rejects tasks from
+  lost workers, prefetches one task, and allows in-flight deliveries to finish
+  within `HOCWACHT_SHUTDOWN_TIMEOUT_SECONDS`. A task is acknowledged only after
+  the attempt and its new state are committed. If a worker dies mid-delivery,
+  the stale `locked_at` lease lets a later task or the scanner reclaim it.
+- **Concurrency**: delivery is I/O-bound. The default worker uses prefork
+  concurrency `4`, with one in-flight task per child. Async or thread-based
+  pools can be measured later without changing the durable workflow.
+
+Delivery and dead-letter permissions:
+
+| Operation | Permission |
+| --- | --- |
+| Get a delivery or its attempts, list/get dead-letter entries | `read` |
+| Retry a dead-lettered delivery | `replay:execute` |
+| Dismiss a dead-letter entry | `config:delete` |
+
+Cross-organization delivery and dead-letter access returns `404`.
+
 ### Continuous integration
 
 `.github/workflows/ci.yml` runs on every push and pull request:
@@ -301,7 +396,7 @@ Example rule:
 | --- | --- |
 | `lint` | Ruff check + format check over `hocwacht`, `tests`, `alembic`, and `scripts` (pinned version for local/CI parity). |
 | `test` | Pytest on Python 3.14 against a PostgreSQL 16 service; the test database is created and migrated automatically. |
-| `docker-smoke` | Builds the Compose stack, waits for `/health`, asserts `/health/ready` is `200`, verifies `X-Request-ID` echo, bootstraps a tenant and resolves it via `/v1/principal`, runs `scripts/smoke_feature3.py` (source secret-once, ETag `428`/`412`, destination SSRF rejection, header redaction, soft delete, audit rows), runs `scripts/smoke_feature4.py` (signed webhook `202`, duplicate `200`, invalid signature `401`, malformed JSON `400`, non-JSON `415`, oversize `413`, event/audit rows), runs `scripts/smoke_feature5.py` (two-rule fan-out, duplicate suppression, rule ETag `428`/`412`/`200`), asserts 2 deliveries and 2 outbox rows, waits for Beat + the worker to mark them dispatched/queued, and asserts readiness flips to `503` (liveness stays `200`) while Redis is stopped. |
+| `docker-smoke` | Builds the Compose stack with the `smoke` profile, waits for `/health`, asserts `/health/ready` is `200`, verifies `X-Request-ID` echo, bootstraps a tenant and resolves it via `/v1/principal`, runs `scripts/smoke_feature3.py` (source secret-once, ETag `428`/`412`, destination SSRF rejection, header redaction, soft delete, audit rows), runs `scripts/smoke_feature4.py` (signed webhook `202`, duplicate `200`, invalid signature `401`, malformed JSON `400`, non-JSON `415`, oversize `413`, event/audit rows), runs `scripts/smoke_feature5.py` (two-rule fan-out, duplicate suppression, rule ETag `428`/`412`/`200`), waits for the worker to deliver both routed events to the mock destination, runs `scripts/smoke_feature6.py` (500→500→200 success, permanent 400 failure, exhausted retries → dead-letter, ordered attempts, dead-letter retry and dismiss), and asserts readiness flips to `503` (liveness stays `200`) while Redis is stopped. |
 
 ---
 
@@ -427,9 +522,17 @@ Optional variables (with defaults) include `HOCWACHT_ENVIRONMENT`,
 `HOCWACHT_SSRF_ALLOW_PRIVATE_TARGETS` (default `false`),
 `HOCWACHT_SSRF_ALLOW_HOSTS` (comma-separated allowlist),
 `HOCWACHT_WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS` (default `300`),
-`HOCWACHT_ROUTING_RULES_CACHE_TTL_SECONDS` (default `30`), and
-`HOCWACHT_OUTBOX_BATCH_SIZE` (default `100`). See `.env.example` for the full
-set.
+`HOCWACHT_ROUTING_RULES_CACHE_TTL_SECONDS` (default `30`),
+`HOCWACHT_OUTBOX_BATCH_SIZE` (default `100`),
+`HOCWACHT_DELIVERY_BASE_DELAY_SECONDS` (default `2`),
+`HOCWACHT_DELIVERY_MAX_DELAY_SECONDS` (default `300`),
+`HOCWACHT_DELIVERY_JITTER` (default `true`),
+`HOCWACHT_DELIVERY_RESPONSE_BODY_LIMIT_BYTES` (default `2048`),
+`HOCWACHT_DELIVERY_SCAN_INTERVAL_SECONDS` (default `10`),
+`HOCWACHT_DELIVERY_SCAN_BATCH_SIZE` (default `100`),
+`HOCWACHT_DELIVERY_LOCK_TIMEOUT_SECONDS` (default `300`), and
+`HOCWACHT_DELIVERY_QUEUE_LEASE_SECONDS` (default `60`). See `.env.example` for
+the full set.
 
 Missing required values produce an immediate error such as:
 
@@ -472,6 +575,12 @@ Official Postgres image variables (`HOCWACHT_POSTGRES_DB`,
 | `GET` | `/v1/routing-rules/{rule_id}` | Get a rule. Returns an `ETag` version. |
 | `PATCH` | `/v1/routing-rules/{rule_id}` | Update a rule. Requires `If-Match`; `428` when missing, `412` when stale. |
 | `DELETE` | `/v1/routing-rules/{rule_id}` | Soft-delete and disable a rule. Returns `204`; requires `rules:manage`. |
+| `GET` | `/v1/deliveries/{delivery_id}` | Get a delivery's state, attempts, next retry, and last error. |
+| `GET` | `/v1/deliveries/{delivery_id}/attempts` | List every attempt for a delivery in attempt order. |
+| `GET` | `/v1/dead-letter` | List dead-letter entries in the caller's organization. |
+| `GET` | `/v1/dead-letter/{entry_id}` | Get a dead-letter entry. |
+| `POST` | `/v1/dead-letter/{entry_id}/retry` | Reset and requeue a dead-lettered delivery; requires `replay:execute`. |
+| `DELETE` | `/v1/dead-letter/{entry_id}` | Dismiss a dead-letter entry without retrying; returns `204` and requires `config:delete`. |
 
 Authenticate admin calls with a bearer token:
 
@@ -574,6 +683,20 @@ migrations once per session. Override the server with
 .venv/bin/ruff format --check hocwacht tests alembic scripts
 ```
 
+The Docker smoke suite includes a deterministic mock destination. Start it
+alongside the stack:
+
+```bash
+docker compose --profile smoke up -d --build
+docker compose exec api python scripts/bootstrap_org.py \
+  --org-name "Smoke" --org-slug smoke --email smoke@example.test
+python3 scripts/smoke_feature6.py "$HOCWACHT_API_KEY"
+```
+
+`mock-destination` serves `/success`, `/retry-then-success`, `/permanent`,
+`/always-503`, and `/slow`. The API and worker must allow the host through
+`HOCWACHT_SSRF_ALLOW_HOSTS=mock-destination` (the CI `.env` sets this).
+
 Current coverage:
 
 - `tests/unit/test_config.py` — fail-fast configuration.
@@ -623,6 +746,21 @@ Current coverage:
   filters, payload conditions, live-delivery uniqueness (and replay exemption),
   outbox enqueue/dispatch/backoff/crash re-enqueue, bad-rule isolation, and
   routing-error isolation from event storage.
+- `tests/unit/test_retry_policy.py` — fixed/exponential/none policies, delay
+  caps, full jitter, injectable randomness and clock, and attempt validation.
+- `tests/unit/test_failure_classification.py` — 2xx success, `408`/`429`/`5xx`
+  retryable, other `4xx` permanent, timeouts/connection errors retryable, and
+  poison never retried.
+- `tests/unit/test_worker_config.py` — late acknowledgement, rejected lost
+  tasks, prefetch of one, graceful shutdown window, and both Beat schedules.
+- `tests/integration/test_delivery_execution.py` — 500→500→200 success,
+  permanent 400 failure without retry, exhausted retries → dead-letter, timeout
+  classification, response-body cap, decrypted headers, live/stale claims,
+  fixed retry delay, disabled retries, scanner due-row leasing and stale
+  reclaim, concurrent `SKIP LOCKED` scanners, and unique attempt numbers.
+- `tests/integration/test_dead_letter_api.py` — delivery and ordered-attempt
+  reads, dead-letter list/get, retry through the outbox, dismiss, cross-org
+  `404`, and role permissions.
 
 ---
 
@@ -633,17 +771,17 @@ hocwacht/
   api/            # dependencies, authentication, versioned routers/endpoints
   core/           # config, logging, request context, security, policy, encryption, signatures, SSRF, ETag, exceptions
   db/             # SQLAlchemy base, metadata, mixins, engine/session factory
-  models/         # organizations, users, API keys, audit logs, sources, destinations, events, routing rules, deliveries, outbox
+  models/         # organizations, users, API keys, audit logs, sources, destinations, events, routing rules, deliveries, delivery attempts, dead-letter entries, outbox
   repositories/   # tenant-scoped database queries
   schemas/        # request/response models
   services/       # audit, tenancy, sources, destinations, ingestion, routing, delivery
   utils/          # shared time and helper modules
-  workers/        # Celery application and tasks (outbox dispatcher, delivery claim)
+  workers/        # Celery application and tasks (outbox dispatcher, retry scanner, delivery executor)
   main.py         # create_app(), lifespan, entrypoint
-alembic/          # migrations (000001_tenancy, 000002_sources_destinations, 000003_events, 000004_routing_outbox)
+alembic/          # migrations (000001_tenancy, 000002_sources_destinations, 000003_events, 000004_routing_outbox, 000005_delivery_attempts_dead_letter)
 database/         # SQL schema and seeds
 docs/             # OpenAPI spec, Swagger UI page, ERD
-scripts/          # bootstrap_org.py, export_openapi.py, smoke_feature3.py, smoke_feature4.py, smoke_feature5.py
+scripts/          # bootstrap_org.py, export_openapi.py, smoke_feature3.py, smoke_feature4.py, smoke_feature5.py, smoke_feature6.py, mock_destination.py
 tests/            # unit and integration tests
 .github/workflows/ci.yml
 Dockerfile
@@ -675,6 +813,11 @@ and the Alembic migrations in `alembic/versions/`. Current migrations:
   delivery_mode = 'live'`; the outbox has a unique
   `(aggregate_type, aggregate_id, event_type)` constraint and a
   `(status, available_at)` index for the dispatcher.
+- `alembic/versions/000005_delivery_attempts_dead_letter.py` —
+  `delivery_attempts` and `dead_letter_entries`, plus `deliveries.locked_at`
+  and the `(status, next_attempt_at)` / `(status, locked_at)` indexes used by
+  the retry scanner and stale-claim recovery. Attempt numbers are unique per
+  delivery.
 
 Useful commands:
 
@@ -695,9 +838,8 @@ described above and in `docs/openapi.json`):
 
 ## Not built yet
 
-- **HTTP delivery execution**: `execute_delivery` currently claims a delivery by
-  moving it to `queued`. Signing outbound requests, retries, backoff scheduling,
-  and dead-letter handling are not implemented yet.
 - **Replay**: replay delivery mode and the replay API/service are placeholders.
-- **Public delivery and dead-letter APIs**: listing deliveries, attempts, and
-  dead-letter entries is not exposed yet.
+- **Signing outbound deliveries**: outbound requests currently send Hocwacht
+  identity headers but are not cryptographically signed for the destination.
+- **Delivery listing**: deliveries are fetched by ID; organization-wide
+  delivery listing and filtering are not exposed yet.

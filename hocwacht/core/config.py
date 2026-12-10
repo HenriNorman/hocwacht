@@ -75,6 +75,24 @@ class Settings(BaseSettings):
     routing_rules_cache_ttl_seconds: int = Field(default=30, ge=1, le=3_600)
     outbox_batch_size: int = Field(default=100, ge=1, le=1_000)
 
+    # Delivery execution --------------------------------------------------
+    # Retry backoff bounds.  Exponential backoff doubles the base delay and is
+    # capped; full jitter scales the result by a random fraction.
+    delivery_base_delay_seconds: float = Field(default=2.0, ge=0)
+    delivery_max_delay_seconds: float = Field(default=300.0, ge=0)
+    delivery_jitter: bool = True
+    # Store enough of the response body to debug a failure, never the whole
+    # thing.  Request headers and destination auth material are never stored.
+    delivery_response_body_limit_bytes: int = Field(default=2_048, ge=0, le=1_048_576)
+    # Retry scanner cadence and batch size.
+    delivery_scan_interval_seconds: float = Field(default=10.0, gt=0)
+    delivery_scan_batch_size: int = Field(default=100, ge=1, le=1_000)
+    # How long a worker may own a delivery before another run may reclaim it.
+    delivery_lock_timeout_seconds: int = Field(default=300, ge=1)
+    # How long an enqueued retry waits before the scanner may enqueue it again
+    # if the broker message was lost.
+    delivery_queue_lease_seconds: int = Field(default=60, ge=1)
+
     # Operational behaviour ----------------------------------------------
     readiness_timeout_seconds: float = Field(default=3.0, gt=0)
     shutdown_timeout_seconds: float = Field(default=30.0, gt=0)

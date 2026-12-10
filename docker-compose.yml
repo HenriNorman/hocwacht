@@ -59,6 +59,16 @@ services:
       timeout: 5s
       retries: 20
 
+  mock-destination:
+    image: hocwacht:latest
+    container_name: hocwacht_mock_destination
+    profiles: ["smoke"]
+    command: python scripts/mock_destination.py --port 8080
+    healthcheck:
+      disable: true
+    volumes:
+      - .:/code
+
   createbucket-seaweed:
     image: curlimages/curl:latest
     container_name: hocwacht_createbucket_seaweed

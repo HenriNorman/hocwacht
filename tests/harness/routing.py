@@ -35,10 +35,23 @@ def create_destination(
     *,
     name: str = "Destination",
     url: str = PUBLIC_URL,
+    method: str = "POST",
+    timeout_seconds: int = 10,
+    retry_policy: str = "exponential",
+    max_attempts: int = 5,
+    headers: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     response = client.post(
         "/v1/destinations",
-        json={"name": name, "url": url},
+        json={
+            "name": name,
+            "url": url,
+            "method": method,
+            "timeout_seconds": timeout_seconds,
+            "retry_policy": retry_policy,
+            "max_attempts": max_attempts,
+            "headers": headers,
+        },
         headers=auth_header(tenant),
     )
     assert response.status_code == 201, response.text

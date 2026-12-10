@@ -47,6 +47,10 @@ celery.conf.update(
         "dispatch-outbox": {
             "task": "hocwacht.dispatch_outbox",
             "schedule": 5.0,
-        }
+        },
+        "scan-deliveries": {
+            "task": "hocwacht.scan_deliveries",
+            "schedule": settings.delivery_scan_interval_seconds,
+        },
     },
 )

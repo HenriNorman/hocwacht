@@ -39,6 +39,12 @@ class Delivery(Base, UUIDPrimaryKeyMixin, TimestampMixin):
             "status",
             "created_at",
         ),
+        Index(
+            "ix_deliveries_status_next_attempt_at",
+            "status",
+            "next_attempt_at",
+        ),
+        Index("ix_deliveries_status_locked_at", "status", "locked_at"),
         Index("ix_deliveries_event_id", "event_id"),
         Index("ix_deliveries_destination_id", "destination_id"),
         Index(
@@ -74,6 +80,11 @@ class Delivery(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         Integer, nullable=False, default=0, server_default=text("0")
     )
     next_attempt_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    # Set while a worker owns the delivery.  A stale value lets a later run
+    # reclaim work after a worker is killed mid-delivery.
+    locked_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)

@@ -103,8 +103,9 @@ def _truncate(engine: Engine) -> None:
     with engine.begin() as connection:
         connection.execute(
             text(
-                "TRUNCATE TABLE audit_logs, api_keys, deliveries, destinations, "
-                "events, outbox_events, routing_rules, sources, users, "
+                "TRUNCATE TABLE audit_logs, api_keys, dead_letter_entries, "
+                "deliveries, delivery_attempts, destinations, events, "
+                "outbox_events, routing_rules, sources, users, "
                 "organizations RESTART IDENTITY CASCADE"
             )
         )

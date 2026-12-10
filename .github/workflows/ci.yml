@@ -97,16 +97,24 @@ jobs:
           docker compose version
 
       - name: Prepare environment file
-        run: cp .env.example .env
+        run: |
+          cp .env.example .env
+          cat >> .env <<'EOF'
+          HOCWACHT_SSRF_ALLOW_HOSTS=mock-destination
+          HOCWACHT_DELIVERY_SCAN_INTERVAL_SECONDS=1
+          HOCWACHT_DELIVERY_BASE_DELAY_SECONDS=0.1
+          HOCWACHT_DELIVERY_MAX_DELAY_SECONDS=1
+          HOCWACHT_DELIVERY_JITTER=false
+          EOF
 
       - name: Validate compose configuration
-        run: docker compose config --quiet
+        run: docker compose --profile smoke config --quiet
 
       - name: Build images
         run: docker compose build
 
       - name: Start the stack
-        run: docker compose up -d
+        run: docker compose --profile smoke up -d
 
       - name: Wait for the API and verify health endpoints
         run: |
@@ -214,7 +222,8 @@ jobs:
             | awk '/^API key:/ { print $3 }')
           test -n "$key"
 
-          python3 scripts/smoke_feature5.py "$key"
+          python3 scripts/smoke_feature5.py "$key" \
+            --destination-url http://mock-destination:8080/success
 
           q() {
             docker compose exec -T postgres psql -U postgres -d hocwacht \
@@ -234,23 +243,59 @@ jobs:
           echo "outbox_rows=$rows"
           test "$rows" = "2"
 
-          # Beat dispatches the outbox and the worker claims both deliveries.
-          # Poll because beat runs on a short interval.
-          for attempt in $(seq 1 30); do
+          # Beat dispatches the outbox and the worker delivers to the mock.
+          # Poll because Beat and the worker run on short intervals.
+          for attempt in $(seq 1 60); do
             dispatched=$(q "SELECT count(*) FROM outbox_events WHERE org_id = $org AND status = 'dispatched'")
-            queued=$(q "SELECT count(*) FROM deliveries WHERE org_id = $org AND status = 'queued'")
-            echo "attempt=$attempt dispatched=$dispatched queued=$queued"
-            if [ "$dispatched" = "2" ] && [ "$queued" = "2" ]; then
+            delivered=$(q "SELECT count(*) FROM deliveries WHERE org_id = $org AND status = 'delivered'")
+            echo "attempt=$attempt dispatched=$dispatched delivered=$delivered"
+            if [ "$dispatched" = "2" ] && [ "$delivered" = "2" ]; then
               break
             fi
             sleep 1
           done
           test "$dispatched" = "2"
-          test "$queued" = "2"
+          test "$delivered" = "2"
 
           rules=$(q "SELECT count(*) FROM routing_rules WHERE org_id = $org")
           echo "rules=$rules"
           test "$rules" = "2"
+
+      - name: Verify delivery attempts, retries, and dead-letter handling
+        run: |
+          set -euo pipefail
+          key=$(docker compose exec -T api python scripts/bootstrap_org.py \
+            --org-name "CI Feature 6" \
+            --org-slug ci-feature6 \
+            --email ci-feature6@smoke.test \
+            | awk '/^API key:/ { print $3 }')
+          test -n "$key"
+
+          python3 scripts/smoke_feature6.py "$key"
+
+          q() {
+            docker compose exec -T postgres psql -U postgres -d hocwacht \
+              -tAc "$1" | tr -d '[:space:]'
+          }
+          org="(SELECT id FROM organizations WHERE slug = 'ci-feature6')"
+
+          attempts=$(q "SELECT count(*) FROM delivery_attempts WHERE org_id = $org")
+          echo "attempts=$attempts"
+          test "$attempts" = "8"
+
+          dead_letters=$(q "SELECT count(*) FROM dead_letter_entries WHERE org_id = $org")
+          echo "dead_letter_entries=$dead_letters"
+          test "$dead_letters" = "0"
+
+          succeeded=$(q "SELECT count(*) FROM audit_logs WHERE org_id = $org AND action = 'delivery.succeeded'")
+          failed=$(q "SELECT count(*) FROM audit_logs WHERE org_id = $org AND action = 'delivery.failed'")
+          retried=$(q "SELECT count(*) FROM audit_logs WHERE org_id = $org AND action = 'delivery.retry_scheduled'")
+          dead=$(q "SELECT count(*) FROM audit_logs WHERE org_id = $org AND action = 'delivery.dead_lettered'")
+          echo "audits succeeded=$succeeded failed=$failed retried=$retried dead=$dead"
+          test "$succeeded" = "1"
+          test "$failed" = "1"
+          test "$retried" = "4"
+          test "$dead" = "2"
 
       - name: Readiness reflects a dependency outage while liveness stays green
         run: |

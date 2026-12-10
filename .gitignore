@@ -17,3 +17,5 @@ postgres_data/
 redis_data/
 seaweedfs_data/
 minio_data/
+
+schema.sql

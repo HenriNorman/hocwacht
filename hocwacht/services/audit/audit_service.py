@@ -35,6 +35,12 @@ class AuditAction(StrEnum):
     ROUTING_RULE_UPDATED = "routing_rule.updated"
     ROUTING_RULE_DELETED = "routing_rule.deleted"
     EVENT_RECEIVED = "event.received"
+    DELIVERY_SUCCEEDED = "delivery.succeeded"
+    DELIVERY_RETRY_SCHEDULED = "delivery.retry_scheduled"
+    DELIVERY_FAILED = "delivery.failed"
+    DELIVERY_DEAD_LETTERED = "delivery.dead_lettered"
+    DEAD_LETTER_RETRIED = "dead_letter.retried"
+    DEAD_LETTER_DELETED = "dead_letter.deleted"
 
 
 def record(
@@ -55,6 +61,30 @@ def record(
         resource_type=resource_type,
         resource_id=str(resource_id) if resource_id is not None else None,
         request_id=ctx.request_id or None,
+        event_metadata=dict(metadata or {}),
+    )
+    return audit_log_repo.add(session, entry)
+
+
+def record_system(
+    session: AsyncSession,
+    *,
+    org_id: UUID,
+    action: AuditAction | str,
+    resource_type: str,
+    resource_id: UUID | str | None = None,
+    metadata: dict[str, Any] | None = None,
+    request_id: str | None = None,
+) -> AuditLog:
+    """Add an audit row for work performed by a background worker."""
+    entry = AuditLog(
+        org_id=org_id,
+        actor_type=ActorType.SYSTEM.value,
+        actor_id=None,
+        action=action.value if isinstance(action, AuditAction) else action,
+        resource_type=resource_type,
+        resource_id=str(resource_id) if resource_id is not None else None,
+        request_id=request_id or None,
         event_metadata=dict(metadata or {}),
     )
     return audit_log_repo.add(session, entry)

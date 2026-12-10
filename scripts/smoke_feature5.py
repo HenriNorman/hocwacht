@@ -79,13 +79,15 @@ def create_source(base_url: str, api_key: str) -> dict[str, Any]:
     return body
 
 
-def create_destination(base_url: str, api_key: str, name: str) -> dict[str, Any]:
+def create_destination(
+    base_url: str, api_key: str, name: str, url: str = PUBLIC_URL
+) -> dict[str, Any]:
     status, body = request(
         base_url,
         "POST",
         "/v1/destinations",
         api_key=api_key,
-        body=json.dumps({"name": name, "url": PUBLIC_URL}).encode(),
+        body=json.dumps({"name": name, "url": url}).encode(),
         headers={"Content-Type": "application/json"},
     )
     check(f"create destination {name} -> 201", status == 201)
@@ -134,10 +136,10 @@ def send_webhook(
     )
 
 
-def run(base_url: str, api_key: str) -> None:
+def run(base_url: str, api_key: str, destination_url: str = PUBLIC_URL) -> None:
     source = create_source(base_url, api_key)
-    first = create_destination(base_url, api_key, "Smoke first")
-    second = create_destination(base_url, api_key, "Smoke second")
+    first = create_destination(base_url, api_key, "Smoke first", destination_url)
+    second = create_destination(base_url, api_key, "Smoke second", destination_url)
     first_rule = create_rule(
         base_url,
         api_key,
@@ -218,10 +220,19 @@ def main() -> int:
         default="http://127.0.0.1:8000",
         help="API base URL (default: http://127.0.0.1:8000)",
     )
+    parser.add_argument(
+        "--destination-url",
+        default=PUBLIC_URL,
+        help=f"Destination URL (default: {PUBLIC_URL})",
+    )
     args = parser.parse_args()
 
     try:
-        run(args.base_url.rstrip("/"), args.api_key)
+        run(
+            args.base_url.rstrip("/"),
+            args.api_key,
+            args.destination_url,
+        )
     except SmokeFailure as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
         return 1
