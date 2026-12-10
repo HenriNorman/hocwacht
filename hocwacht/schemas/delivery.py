@@ -15,6 +15,7 @@ class DeliveryRead(BaseModel):
     event_id: UUID
     destination_id: UUID
     routing_rule_id: UUID | None = None
+    replay_of_delivery_id: UUID | None = None
     delivery_mode: str
     status: str
     attempts: int

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from hocwacht.models.delivery import Delivery
 from hocwacht.models.event import Event
 
 
@@ -35,3 +37,62 @@ async def get_for_org(
     return await session.scalar(
         select(Event).where(Event.id == event_id, Event.org_id == org_id)
     )
+
+
+async def list_for_org(
+    session: AsyncSession,
+    org_id: UUID,
+    *,
+    limit: int,
+    cursor_received_at: datetime | None = None,
+    cursor_id: UUID | None = None,
+    source_id: UUID | None = None,
+    event_type: str | None = None,
+    status: str | None = None,
+    received_after: datetime | None = None,
+    received_before: datetime | None = None,
+    delivery_status: str | None = None,
+) -> list[Event]:
+    """List events with keyset pagination and optional filters.
+
+    Rows are ordered by ``(created_at DESC, id DESC)``.  The cursor is the last
+    row of the previous page, so inserts during pagination cannot shift or skip
+    an already-returned row.  ``created_at`` is the public ``received_at``.
+    """
+    stmt = select(Event).where(Event.org_id == org_id)
+
+    if source_id is not None:
+        stmt = stmt.where(Event.source_id == source_id)
+    if event_type is not None:
+        stmt = stmt.where(Event.event_type == event_type)
+    if status is not None:
+        stmt = stmt.where(Event.status == status)
+    if received_after is not None:
+        stmt = stmt.where(Event.created_at >= received_after)
+    if received_before is not None:
+        stmt = stmt.where(Event.created_at <= received_before)
+    if delivery_status is not None:
+        stmt = stmt.where(
+            select(Delivery.id)
+            .where(
+                Delivery.org_id == org_id,
+                Delivery.event_id == Event.id,
+                Delivery.status == delivery_status,
+            )
+            .exists()
+        )
+
+    if cursor_received_at is not None and cursor_id is not None:
+        stmt = stmt.where(
+            or_(
+                Event.created_at < cursor_received_at,
+                and_(
+                    Event.created_at == cursor_received_at,
+                    Event.id < cursor_id,
+                ),
+            )
+        )
+
+    stmt = stmt.order_by(Event.created_at.desc(), Event.id.desc()).limit(limit)
+    result = await session.scalars(stmt)
+    return list(result)

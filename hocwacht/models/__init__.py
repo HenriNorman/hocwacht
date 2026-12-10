@@ -15,6 +15,7 @@ from hocwacht.models.destination import Destination
 from hocwacht.models.event import Event
 from hocwacht.models.organization import Organization
 from hocwacht.models.outbox_event import OutboxEvent
+from hocwacht.models.replay_request import ReplayRequest
 from hocwacht.models.routing_rule import RoutingRule
 from hocwacht.models.source import Source
 from hocwacht.models.user import User
@@ -29,6 +30,7 @@ __all__ = [
     "Event",
     "Organization",
     "OutboxEvent",
+    "ReplayRequest",
     "RoutingRule",
     "Source",
     "User",

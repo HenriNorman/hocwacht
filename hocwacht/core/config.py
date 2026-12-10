@@ -71,6 +71,11 @@ class Settings(BaseSettings):
     # Webhook ingestion ---------------------------------------------------
     webhook_timestamp_tolerance_seconds: int = Field(default=300, ge=1, le=86_400)
 
+    # Event inspection ----------------------------------------------------
+    # Event lists return only a bounded payload preview; the detail endpoint
+    # returns the full stored JSON.
+    event_payload_preview_bytes: int = Field(default=512, ge=1, le=65_536)
+
     # Routing and outbox --------------------------------------------------
     routing_rules_cache_ttl_seconds: int = Field(default=30, ge=1, le=3_600)
     outbox_batch_size: int = Field(default=100, ge=1, le=1_000)

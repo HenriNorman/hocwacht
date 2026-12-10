@@ -47,6 +47,7 @@ class Delivery(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         Index("ix_deliveries_status_locked_at", "status", "locked_at"),
         Index("ix_deliveries_event_id", "event_id"),
         Index("ix_deliveries_destination_id", "destination_id"),
+        Index("ix_deliveries_replay_of_delivery_id", "replay_of_delivery_id"),
         Index(
             "uq_deliveries_event_id_destination_id_live",
             "event_id",
@@ -69,6 +70,11 @@ class Delivery(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     )
     routing_rule_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("routing_rules.id", ondelete="SET NULL"), nullable=True
+    )
+    # Replay lineage.  A replay points at the live (or earlier replay) delivery
+    # it was created from; the original event and delivery are never mutated.
+    replay_of_delivery_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("deliveries.id", ondelete="SET NULL"), nullable=True
     )
     delivery_mode: Mapped[str] = mapped_column(
         String(16), nullable=False, default="live", server_default=text("'live'")

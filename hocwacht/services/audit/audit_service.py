@@ -35,6 +35,8 @@ class AuditAction(StrEnum):
     ROUTING_RULE_UPDATED = "routing_rule.updated"
     ROUTING_RULE_DELETED = "routing_rule.deleted"
     EVENT_RECEIVED = "event.received"
+    EVENT_REPLAYED = "event.replayed"
+    EVENT_TEST_DELIVERY_REQUESTED = "event.test_delivery_requested"
     DELIVERY_SUCCEEDED = "delivery.succeeded"
     DELIVERY_RETRY_SCHEDULED = "delivery.retry_scheduled"
     DELIVERY_FAILED = "delivery.failed"

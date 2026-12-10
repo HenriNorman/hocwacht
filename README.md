@@ -388,6 +388,69 @@ Delivery and dead-letter permissions:
 
 Cross-organization delivery and dead-letter access returns `404`.
 
+### Feature 7 — Event inspection, replay, and test mode
+
+Operators can list and inspect stored events, follow their delivery history,
+replay an event to one destination, and run a test delivery without touching
+live state.
+
+- **Schema** (`alembic/versions/000006_event_replay.py`):
+  - `deliveries.replay_of_delivery_id` — nullable self-reference to the live
+    delivery a replay came from. Replays never mutate the original event or
+    delivery.
+  - `replay_requests` — tenant-scoped `(org_id, idempotency_key)` unique
+    records. Each row stores a SHA-256 request hash, the mode, the event,
+    destination, and the replay delivery it created.
+- **Event list** (`GET /v1/events`): keyset pagination ordered by
+  `received_at DESC, id DESC`, where the API's `received_at` is the stored
+  `events.created_at`. The cursor is URL-safe base64 of the last row's
+  `(received_at, id)` pair. The endpoint fetches `limit + 1`, caps the page at
+  `100`, and returns `next_cursor` plus `has_more`. Inserts during pagination
+  cannot shift or duplicate a row already returned.
+- **Filters**: `source_id`, `event_type`, `status`, `received_after`,
+  `received_before`, and `delivery_status`. `delivery_status` uses an
+  `EXISTS` subquery, so an event is returned once even when several deliveries
+  match. An inverted time range returns `400 invalid_time_range`; a malformed
+  cursor returns `400 invalid_cursor`.
+- **Event detail** (`GET /v1/events/{event_id}`): event metadata, full stored
+  payload, bounded payload preview, raw-body size, delivery summaries,
+  destination names, retry-budget and stored-attempt counts, replay lineage,
+  and each delivery's dead-letter state and reason. List responses never
+  include the full payload; previews are capped by
+  `HOCWACHT_EVENT_PAYLOAD_PREVIEW_BYTES` (default `512`).
+  `GET /v1/events/{event_id}/deliveries` returns the same delivery summaries
+  on their own.
+- **Replay** (`POST /v1/events/{event_id}/replay`): requires `replay:execute`
+  and a single `destination_id`. Replaying one destination at a time is
+  deliberate: replay-all can create a delivery storm. The request creates a
+  new `delivery_mode = replay` delivery with `replay_of_delivery_id` pointing
+  at the live delivery, writes a `delivery.scheduled` outbox row, and audits
+  `event.replayed`. The original event and live delivery are untouched.
+  Soft-deleted destinations return `404`; replay never silently re-enables
+  them.
+- **Replay idempotency**: send `Idempotency-Key`. A repeated request with the
+  same key and parameters returns the original replay delivery with `200`
+  instead of creating another one. Reusing the key with different parameters
+  returns `409`. The unique `(org_id, idempotency_key)` constraint is the
+  final guard against concurrent double-clicks.
+- **Test mode** (`POST /v1/events/{event_id}/test`): creates a
+  `delivery_mode = test` delivery but never a live delivery. The worker
+  validates the stored event and destination, records an attempt with
+  `outcome = test`, and marks the delivery `delivered` **without making an
+  outbound HTTP request**. This tests the stored payload and routing context
+  with zero production side effects. The request audits
+  `event.test_delivery_requested`.
+- **Permissions and tenancy**: event reads use `read`; replay and test use
+  `replay:execute`. Cross-organization event, delivery-history, and replay
+  access returns `404`.
+
+Event inspection and replay permissions:
+
+| Operation | Permission |
+| --- | --- |
+| List/get events and their delivery history | `read` |
+| Replay an event or request a test delivery | `replay:execute` |
+
 ### Continuous integration
 
 `.github/workflows/ci.yml` runs on every push and pull request:
@@ -396,7 +459,7 @@ Cross-organization delivery and dead-letter access returns `404`.
 | --- | --- |
 | `lint` | Ruff check + format check over `hocwacht`, `tests`, `alembic`, and `scripts` (pinned version for local/CI parity). |
 | `test` | Pytest on Python 3.14 against a PostgreSQL 16 service; the test database is created and migrated automatically. |
-| `docker-smoke` | Builds the Compose stack with the `smoke` profile, waits for `/health`, asserts `/health/ready` is `200`, verifies `X-Request-ID` echo, bootstraps a tenant and resolves it via `/v1/principal`, runs `scripts/smoke_feature3.py` (source secret-once, ETag `428`/`412`, destination SSRF rejection, header redaction, soft delete, audit rows), runs `scripts/smoke_feature4.py` (signed webhook `202`, duplicate `200`, invalid signature `401`, malformed JSON `400`, non-JSON `415`, oversize `413`, event/audit rows), runs `scripts/smoke_feature5.py` (two-rule fan-out, duplicate suppression, rule ETag `428`/`412`/`200`), waits for the worker to deliver both routed events to the mock destination, runs `scripts/smoke_feature6.py` (500→500→200 success, permanent 400 failure, exhausted retries → dead-letter, ordered attempts, dead-letter retry and dismiss), and asserts readiness flips to `503` (liveness stays `200`) while Redis is stopped. |
+| `docker-smoke` | Builds the Compose stack with the `smoke` profile, waits for `/health`, asserts `/health/ready` is `200`, verifies `X-Request-ID` echo, bootstraps a tenant and resolves it via `/v1/principal`, runs `scripts/smoke_feature3.py` (source secret-once, ETag `428`/`412`, destination SSRF rejection, header redaction, soft delete, audit rows), runs `scripts/smoke_feature4.py` (signed webhook `202`, duplicate `200`, invalid signature `401`, malformed JSON `400`, non-JSON `415`, oversize `413`, event/audit rows), runs `scripts/smoke_feature5.py` (two-rule fan-out, duplicate suppression, rule ETag `428`/`412`/`200`), waits for the worker to deliver both routed events to the mock destination, runs `scripts/smoke_feature6.py` (500→500→200 success, permanent 400 failure, exhausted retries → dead-letter, ordered attempts, dead-letter retry and dismiss), runs `scripts/smoke_feature7.py` (keyset pagination, filters, event detail, replay lineage and idempotency, test-mode isolation and audit rows), and asserts readiness flips to `503` (liveness stays `200`) while Redis is stopped. |
 
 ---
 
@@ -522,6 +585,7 @@ Optional variables (with defaults) include `HOCWACHT_ENVIRONMENT`,
 `HOCWACHT_SSRF_ALLOW_PRIVATE_TARGETS` (default `false`),
 `HOCWACHT_SSRF_ALLOW_HOSTS` (comma-separated allowlist),
 `HOCWACHT_WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS` (default `300`),
+`HOCWACHT_EVENT_PAYLOAD_PREVIEW_BYTES` (default `512`),
 `HOCWACHT_ROUTING_RULES_CACHE_TTL_SECONDS` (default `30`),
 `HOCWACHT_OUTBOX_BATCH_SIZE` (default `100`),
 `HOCWACHT_DELIVERY_BASE_DELAY_SECONDS` (default `2`),
@@ -570,6 +634,11 @@ Official Postgres image variables (`HOCWACHT_POSTGRES_DB`,
 | `PATCH` | `/v1/destinations/{destination_id}` | Update a destination. Requires `If-Match`. |
 | `DELETE` | `/v1/destinations/{destination_id}` | Soft-delete a destination. Returns `204`; requires `config:delete`. |
 | `POST` | `/v1/webhooks/{source_id}` | Receive a signed webhook. No bearer key; the source signature authenticates the request. |
+| `GET` | `/v1/events` | List events with keyset pagination and filters. |
+| `GET` | `/v1/events/{event_id}` | Get event metadata, payload preview, delivery summaries, attempts, and dead-letter state. |
+| `GET` | `/v1/events/{event_id}/deliveries` | List an event's delivery history. |
+| `POST` | `/v1/events/{event_id}/replay` | Replay an event to one destination; supports `Idempotency-Key` and requires `replay:execute`. |
+| `POST` | `/v1/events/{event_id}/test` | Create a test delivery without contacting the destination; requires `replay:execute`. |
 | `POST` | `/v1/routing-rules` | Create a rule that maps matching events to one destination; requires `rules:manage`. |
 | `GET` | `/v1/routing-rules` | List the caller's organization's rules ordered by priority. |
 | `GET` | `/v1/routing-rules/{rule_id}` | Get a rule. Returns an `ETag` version. |
@@ -691,6 +760,7 @@ docker compose --profile smoke up -d --build
 docker compose exec api python scripts/bootstrap_org.py \
   --org-name "Smoke" --org-slug smoke --email smoke@example.test
 python3 scripts/smoke_feature6.py "$HOCWACHT_API_KEY"
+python3 scripts/smoke_feature7.py "$HOCWACHT_API_KEY"
 ```
 
 `mock-destination` serves `/success`, `/retry-then-success`, `/permanent`,
@@ -761,6 +831,12 @@ Current coverage:
 - `tests/integration/test_dead_letter_api.py` — delivery and ordered-attempt
   reads, dead-letter list/get, retry through the outbox, dismiss, cross-org
   `404`, and role permissions.
+- `tests/integration/test_event_replay.py` — keyset pagination while new events
+  arrive, every list filter, cursor and time-range validation, bounded payload
+  previews, event detail with attempts and dead-letter state, cross-org `404`,
+  replay lineage, original-event immutability, replay idempotency and key
+  conflicts, disabled destinations, test-mode network isolation, and role
+  permissions.
 
 ---
 
@@ -771,17 +847,17 @@ hocwacht/
   api/            # dependencies, authentication, versioned routers/endpoints
   core/           # config, logging, request context, security, policy, encryption, signatures, SSRF, ETag, exceptions
   db/             # SQLAlchemy base, metadata, mixins, engine/session factory
-  models/         # organizations, users, API keys, audit logs, sources, destinations, events, routing rules, deliveries, delivery attempts, dead-letter entries, outbox
+  models/         # organizations, users, API keys, audit logs, sources, destinations, events, routing rules, deliveries, delivery attempts, dead-letter entries, replay requests, outbox
   repositories/   # tenant-scoped database queries
   schemas/        # request/response models
-  services/       # audit, tenancy, sources, destinations, ingestion, routing, delivery
-  utils/          # shared time and helper modules
+  services/       # audit, tenancy, sources, destinations, ingestion, routing, delivery, replay
+  utils/          # shared time, cursor, and helper modules
   workers/        # Celery application and tasks (outbox dispatcher, retry scanner, delivery executor)
   main.py         # create_app(), lifespan, entrypoint
-alembic/          # migrations (000001_tenancy, 000002_sources_destinations, 000003_events, 000004_routing_outbox, 000005_delivery_attempts_dead_letter)
+alembic/          # migrations (000001_tenancy, 000002_sources_destinations, 000003_events, 000004_routing_outbox, 000005_delivery_attempts_dead_letter, 000006_event_replay)
 database/         # SQL schema and seeds
 docs/             # OpenAPI spec, Swagger UI page, ERD
-scripts/          # bootstrap_org.py, export_openapi.py, smoke_feature3.py, smoke_feature4.py, smoke_feature5.py, smoke_feature6.py, mock_destination.py
+scripts/          # bootstrap_org.py, export_openapi.py, smoke_feature3.py, smoke_feature4.py, smoke_feature5.py, smoke_feature6.py, smoke_feature7.py, mock_destination.py
 tests/            # unit and integration tests
 .github/workflows/ci.yml
 Dockerfile
@@ -818,6 +894,10 @@ and the Alembic migrations in `alembic/versions/`. Current migrations:
   and the `(status, next_attempt_at)` / `(status, locked_at)` indexes used by
   the retry scanner and stale-claim recovery. Attempt numbers are unique per
   delivery.
+- `alembic/versions/000006_event_replay.py` —
+  `deliveries.replay_of_delivery_id` for replay lineage and `replay_requests`
+  for `(org_id, idempotency_key)` replay idempotency. The request row stores a
+  SHA-256 parameter hash and the delivery it created.
 
 Useful commands:
 
@@ -838,8 +918,7 @@ described above and in `docs/openapi.json`):
 
 ## Not built yet
 
-- **Replay**: replay delivery mode and the replay API/service are placeholders.
 - **Signing outbound deliveries**: outbound requests currently send Hocwacht
   identity headers but are not cryptographically signed for the destination.
-- **Delivery listing**: deliveries are fetched by ID; organization-wide
-  delivery listing and filtering are not exposed yet.
+- **Organization-wide delivery listing**: deliveries are fetched by ID or by
+  event; an org-wide delivery list with filters is not exposed yet.

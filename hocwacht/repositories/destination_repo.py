@@ -36,6 +36,26 @@ async def list_for_org(session: AsyncSession, org_id: UUID) -> list[Destination]
     return list(result)
 
 
+async def list_by_ids_for_org(
+    session: AsyncSession, org_id: UUID, destination_ids: list[UUID]
+) -> list[Destination]:
+    """Load destinations by ID, including soft-deleted ones.
+
+    Event history still refers to a destination after it is disabled, so the
+    read model keeps its name available while replay and test requests continue
+    to require an active destination.
+    """
+    if not destination_ids:
+        return []
+    result = await session.scalars(
+        select(Destination).where(
+            Destination.org_id == org_id,
+            Destination.id.in_(destination_ids),
+        )
+    )
+    return list(result)
+
+
 def add(session: AsyncSession, destination: Destination) -> Destination:
     session.add(destination)
     return destination

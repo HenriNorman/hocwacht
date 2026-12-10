@@ -297,6 +297,52 @@ jobs:
           test "$retried" = "4"
           test "$dead" = "2"
 
+      - name: Verify event inspection, replay, and test mode
+        run: |
+          set -euo pipefail
+          key=$(docker compose exec -T api python scripts/bootstrap_org.py \
+            --org-name "CI Feature 7" \
+            --org-slug ci-feature7 \
+            --email ci-feature7@smoke.test \
+            | awk '/^API key:/ { print $3 }')
+          test -n "$key"
+
+          python3 scripts/smoke_feature7.py "$key"
+
+          q() {
+            docker compose exec -T postgres psql -U postgres -d hocwacht \
+              -tAc "$1" | tr -d '[:space:]'
+          }
+          org="(SELECT id FROM organizations WHERE slug = 'ci-feature7')"
+
+          events=$(q "SELECT count(*) FROM events WHERE org_id = $org")
+          echo "events=$events"
+          test "$events" = "3"
+
+          live=$(q "SELECT count(*) FROM deliveries WHERE org_id = $org AND delivery_mode = 'live'")
+          replay=$(q "SELECT count(*) FROM deliveries WHERE org_id = $org AND delivery_mode = 'replay'")
+          test_delivery=$(q "SELECT count(*) FROM deliveries WHERE org_id = $org AND delivery_mode = 'test'")
+          lineage=$(q "SELECT count(*) FROM deliveries WHERE org_id = $org AND replay_of_delivery_id IS NOT NULL")
+          echo "deliveries live=$live replay=$replay test=$test_delivery lineage=$lineage"
+          test "$live" = "3"
+          test "$replay" = "1"
+          test "$test_delivery" = "1"
+          test "$lineage" = "1"
+
+          replay_requests=$(q "SELECT count(*) FROM replay_requests WHERE org_id = $org")
+          echo "replay_requests=$replay_requests"
+          test "$replay_requests" = "1"
+
+          test_attempts=$(q "SELECT count(*) FROM delivery_attempts WHERE org_id = $org AND outcome = 'test'")
+          echo "test_attempts=$test_attempts"
+          test "$test_attempts" = "1"
+
+          replayed=$(q "SELECT count(*) FROM audit_logs WHERE org_id = $org AND action = 'event.replayed'")
+          test_requested=$(q "SELECT count(*) FROM audit_logs WHERE org_id = $org AND action = 'event.test_delivery_requested'")
+          echo "audits replayed=$replayed test_requested=$test_requested"
+          test "$replayed" = "1"
+          test "$test_requested" = "1"
+
       - name: Readiness reflects a dependency outage while liveness stays green
         run: |
           set -euo pipefail

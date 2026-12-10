@@ -9,6 +9,7 @@ from hocwacht.api.v1.endpoints import (
     dead_letter,
     deliveries,
     destinations,
+    events,
     principal,
     routing_rules,
     sources,
@@ -22,5 +23,6 @@ router.include_router(sources.router)
 router.include_router(destinations.router)
 router.include_router(routing_rules.router)
 router.include_router(webhooks.router)
+router.include_router(events.router)
 router.include_router(deliveries.router)
 router.include_router(dead_letter.router)

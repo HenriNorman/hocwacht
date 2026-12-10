@@ -28,6 +28,7 @@ def to_delivery_read(delivery: Delivery) -> DeliveryRead:
         event_id=delivery.event_id,
         destination_id=delivery.destination_id,
         routing_rule_id=delivery.routing_rule_id,
+        replay_of_delivery_id=delivery.replay_of_delivery_id,
         delivery_mode=delivery.delivery_mode,
         status=delivery.status,
         attempts=delivery.attempts,

@@ -34,6 +34,20 @@ async def get_for_delivery(
     )
 
 
+async def list_for_deliveries(
+    session: AsyncSession, org_id: UUID, delivery_ids: list[UUID]
+) -> list[DeadLetterEntry]:
+    if not delivery_ids:
+        return []
+    result = await session.scalars(
+        select(DeadLetterEntry).where(
+            DeadLetterEntry.org_id == org_id,
+            DeadLetterEntry.delivery_id.in_(delivery_ids),
+        )
+    )
+    return list(result)
+
+
 async def list_for_org(
     session: AsyncSession, org_id: UUID, *, limit: int = 100
 ) -> list[DeadLetterEntry]:

@@ -105,7 +105,7 @@ def _truncate(engine: Engine) -> None:
             text(
                 "TRUNCATE TABLE audit_logs, api_keys, dead_letter_entries, "
                 "deliveries, delivery_attempts, destinations, events, "
-                "outbox_events, routing_rules, sources, users, "
+                "outbox_events, replay_requests, routing_rules, sources, users, "
                 "organizations RESTART IDENTITY CASCADE"
             )
         )

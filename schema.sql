@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict 1xFxS6rNhprO6jaI1L6VXb5KBTISWpKNbbFYxklfQyr6OopZpKgDsSFWJUZqZxl
+\restrict jvI1t887XRhdHpyQo1Dm9uCnaNN3JmrzZP3PiCCeMz6kM6wrV62QPcmk3Gte2X3
 
 -- Dumped from database version 16.15
 -- Dumped by pg_dump version 16.15
@@ -111,7 +111,8 @@ CREATE TABLE public.deliveries (
     delivered_at timestamp with time zone,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    locked_at timestamp with time zone
+    locked_at timestamp with time zone,
+    replay_of_delivery_id uuid
 );
 
 
@@ -226,6 +227,26 @@ CREATE TABLE public.outbox_events (
 
 
 ALTER TABLE public.outbox_events OWNER TO postgres;
+
+--
+-- Name: replay_requests; Type: TABLE; Schema: public; Owner: postgres
+--
+
+CREATE TABLE public.replay_requests (
+    id uuid NOT NULL,
+    org_id uuid NOT NULL,
+    idempotency_key character varying(255) NOT NULL,
+    request_hash character varying(64) NOT NULL,
+    mode character varying(16) NOT NULL,
+    event_id uuid NOT NULL,
+    destination_id uuid NOT NULL,
+    delivery_id uuid NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+ALTER TABLE public.replay_requests OWNER TO postgres;
 
 --
 -- Name: routing_rules; Type: TABLE; Schema: public; Owner: postgres
@@ -372,6 +393,14 @@ ALTER TABLE ONLY public.outbox_events
 
 
 --
+-- Name: replay_requests pk_replay_requests; Type: CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.replay_requests
+    ADD CONSTRAINT pk_replay_requests PRIMARY KEY (id);
+
+
+--
 -- Name: routing_rules pk_routing_rules; Type: CONSTRAINT; Schema: public; Owner: postgres
 --
 
@@ -444,6 +473,14 @@ ALTER TABLE ONLY public.outbox_events
 
 
 --
+-- Name: replay_requests uq_replay_requests_org_id_idempotency_key; Type: CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.replay_requests
+    ADD CONSTRAINT uq_replay_requests_org_id_idempotency_key UNIQUE (org_id, idempotency_key);
+
+
+--
 -- Name: sources uq_sources_org_id_slug; Type: CONSTRAINT; Schema: public; Owner: postgres
 --
 
@@ -513,6 +550,13 @@ CREATE INDEX ix_deliveries_org_id ON public.deliveries USING btree (org_id);
 --
 
 CREATE INDEX ix_deliveries_org_id_status_created_at ON public.deliveries USING btree (org_id, status, created_at);
+
+
+--
+-- Name: ix_deliveries_replay_of_delivery_id; Type: INDEX; Schema: public; Owner: postgres
+--
+
+CREATE INDEX ix_deliveries_replay_of_delivery_id ON public.deliveries USING btree (replay_of_delivery_id);
 
 
 --
@@ -604,6 +648,13 @@ CREATE INDEX ix_outbox_events_org_id_status ON public.outbox_events USING btree 
 --
 
 CREATE INDEX ix_outbox_events_status_available_at ON public.outbox_events USING btree (status, available_at);
+
+
+--
+-- Name: ix_replay_requests_org_id_created_at; Type: INDEX; Schema: public; Owner: postgres
+--
+
+CREATE INDEX ix_replay_requests_org_id_created_at ON public.replay_requests USING btree (org_id, created_at);
 
 
 --
@@ -741,6 +792,14 @@ ALTER TABLE ONLY public.deliveries
 
 
 --
+-- Name: deliveries fk_deliveries_replay_of_delivery_id_deliveries; Type: FK CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.deliveries
+    ADD CONSTRAINT fk_deliveries_replay_of_delivery_id_deliveries FOREIGN KEY (replay_of_delivery_id) REFERENCES public.deliveries(id) ON DELETE SET NULL;
+
+
+--
 -- Name: deliveries fk_deliveries_routing_rule_id_routing_rules; Type: FK CONSTRAINT; Schema: public; Owner: postgres
 --
 
@@ -797,6 +856,38 @@ ALTER TABLE ONLY public.outbox_events
 
 
 --
+-- Name: replay_requests fk_replay_requests_delivery_id_deliveries; Type: FK CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.replay_requests
+    ADD CONSTRAINT fk_replay_requests_delivery_id_deliveries FOREIGN KEY (delivery_id) REFERENCES public.deliveries(id) ON DELETE CASCADE;
+
+
+--
+-- Name: replay_requests fk_replay_requests_destination_id_destinations; Type: FK CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.replay_requests
+    ADD CONSTRAINT fk_replay_requests_destination_id_destinations FOREIGN KEY (destination_id) REFERENCES public.destinations(id) ON DELETE CASCADE;
+
+
+--
+-- Name: replay_requests fk_replay_requests_event_id_events; Type: FK CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.replay_requests
+    ADD CONSTRAINT fk_replay_requests_event_id_events FOREIGN KEY (event_id) REFERENCES public.events(id) ON DELETE CASCADE;
+
+
+--
+-- Name: replay_requests fk_replay_requests_org_id_organizations; Type: FK CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.replay_requests
+    ADD CONSTRAINT fk_replay_requests_org_id_organizations FOREIGN KEY (org_id) REFERENCES public.organizations(id) ON DELETE CASCADE;
+
+
+--
 -- Name: routing_rules fk_routing_rules_destination_id_destinations; Type: FK CONSTRAINT; Schema: public; Owner: postgres
 --
 
@@ -840,5 +931,5 @@ ALTER TABLE ONLY public.users
 -- PostgreSQL database dump complete
 --
 
-\unrestrict 1xFxS6rNhprO6jaI1L6VXb5KBTISWpKNbbFYxklfQyr6OopZpKgDsSFWJUZqZxl
+\unrestrict jvI1t887XRhdHpyQo1Dm9uCnaNN3JmrzZP3PiCCeMz6kM6wrV62QPcmk3Gte2X3
 

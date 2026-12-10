@@ -37,6 +37,7 @@ from hocwacht.models.dead_letter_entry import (
     DeadLetterEntry,
 )
 from hocwacht.models.delivery import (
+    DELIVERY_MODE_TEST,
     DELIVERY_STATUS_DEAD_LETTERED,
     DELIVERY_STATUS_DELIVERED,
     DELIVERY_STATUS_DELIVERING,
@@ -103,6 +104,14 @@ async def execute_delivery(
             delivery=delivery,
             destination=destination,
             error="Delivery references a missing event or destination",
+        )
+
+    # Test deliveries validate their references but never contact the live
+    # destination.  They are acknowledged with a synthetic attempt so operators
+    # can see that the test ran without risking production side effects.
+    if delivery.delivery_mode == DELIVERY_MODE_TEST:
+        return await _execute_test_delivery(
+            session, delivery=delivery, destination=destination, now=current
         )
 
     attempt_number = await _next_attempt_number(session, delivery.id)
@@ -205,6 +214,64 @@ async def execute_delivery(
             await client.aclose()
 
 
+async def _execute_test_delivery(
+    session: AsyncSession,
+    *,
+    delivery: Delivery,
+    destination: Destination,
+    now: datetime,
+) -> DeliveryExecutionResult:
+    """Acknowledge a test delivery without making an outbound request."""
+    attempt_number = await _next_attempt_number(session, delivery.id)
+    cycle_attempt = delivery.attempts + 1
+    finished_at = utcnow()
+
+    session.add(
+        DeliveryAttempt(
+            org_id=delivery.org_id,
+            delivery_id=delivery.id,
+            attempt_number=attempt_number,
+            request_url=destination.url,
+            request_method=destination.method,
+            response_status_code=None,
+            response_body=None,
+            error_message=None,
+            outcome="test",
+            duration_ms=0,
+            started_at=finished_at,
+            finished_at=finished_at,
+        )
+    )
+
+    delivery.attempts = cycle_attempt
+    delivery.status = DELIVERY_STATUS_DELIVERED
+    delivery.delivered_at = finished_at
+    delivery.next_attempt_at = None
+    delivery.locked_at = None
+    delivery.last_error = None
+
+    audit_service.record_system(
+        session,
+        org_id=delivery.org_id,
+        action=AuditAction.DELIVERY_SUCCEEDED,
+        resource_type="delivery",
+        resource_id=delivery.id,
+        metadata={
+            "attempt": cycle_attempt,
+            "destination_id": str(delivery.destination_id),
+            "delivery_mode": DELIVERY_MODE_TEST,
+            "network": "skipped",
+            "requested_at": now.isoformat(),
+        },
+    )
+    await session.commit()
+    return DeliveryExecutionResult(
+        status=delivery.status,
+        attempt_number=attempt_number,
+        outcome="test",
+    )
+
+
 async def _next_attempt_number(session: AsyncSession, delivery_id: UUID) -> int:
     """Return the next global attempt number for a delivery.
 
@@ -277,6 +344,7 @@ def _build_request(
         "Content-Type": "application/json",
         "User-Agent": f"hocwacht/{__version__}",
         "X-Hocwacht-Delivery-Id": str(delivery.id),
+        "X-Hocwacht-Delivery-Mode": delivery.delivery_mode,
         "X-Hocwacht-Event-Id": str(event.id),
         "X-Hocwacht-Event-Type": event.event_type,
     }
