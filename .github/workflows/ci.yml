@@ -557,11 +557,18 @@ jobs:
           test "$other_audits" = "0"
 
           metrics=$(curl -sS http://127.0.0.1:8000/metrics)
-          echo "$metrics" | grep -q '^hocwacht_webhooks_received_total'
-          echo "$metrics" | grep -q '^hocwacht_deliveries_total'
-          echo "$metrics" | grep -q '^hocwacht_delivery_duration_seconds'
-          echo "$metrics" | grep -q '^hocwacht_retry_queue_depth'
-          echo "$metrics" | grep -q '^hocwacht_dead_letter_total'
+          # Assert the families are registered.  Counters with labels emit only
+          # ``# HELP``/``# TYPE`` until a label combination is observed, and the
+          # API process never executes deliveries (workers do), so requiring an
+          # exported sample line would fail on a fresh stack.
+          for metric in \
+            hocwacht_webhooks_received_total \
+            hocwacht_deliveries_total \
+            hocwacht_delivery_duration_seconds \
+            hocwacht_retry_queue_depth \
+            hocwacht_dead_letter_total; do
+            echo "$metrics" | grep -q "^# HELP ${metric} "
+          done
 
       - name: Scale workers without container_name conflicts
         run: |
