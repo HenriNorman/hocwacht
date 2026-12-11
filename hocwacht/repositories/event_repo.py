@@ -9,7 +9,7 @@ from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from hocwacht.models.delivery import Delivery
-from hocwacht.models.event import Event
+from hocwacht.models.event import PAYLOAD_STORAGE_OBJECT, Event
 
 
 def add(session: AsyncSession, event: Event) -> Event:
@@ -96,3 +96,35 @@ async def list_for_org(
     stmt = stmt.order_by(Event.created_at.desc(), Event.id.desc()).limit(limit)
     result = await session.scalars(stmt)
     return list(result)
+
+
+async def list_object_backed_before(
+    session: AsyncSession,
+    org_id: UUID,
+    cutoff: datetime,
+    *,
+    limit: int,
+) -> list[Event]:
+    """Return object-backed events older than ``cutoff``, oldest first."""
+    result = await session.scalars(
+        select(Event)
+        .where(
+            Event.org_id == org_id,
+            Event.payload_storage_type == PAYLOAD_STORAGE_OBJECT,
+            Event.created_at < cutoff,
+        )
+        .order_by(Event.created_at.asc(), Event.id.asc())
+        .limit(limit)
+    )
+    return list(result)
+
+
+async def list_object_keys(session: AsyncSession, org_id: UUID) -> set[str]:
+    """Return every object key currently referenced by an event in the org."""
+    result = await session.scalars(
+        select(Event.payload_object_key).where(
+            Event.org_id == org_id,
+            Event.payload_object_key.is_not(None),
+        )
+    )
+    return {key for key in result if key is not None}

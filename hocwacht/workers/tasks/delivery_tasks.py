@@ -21,6 +21,7 @@ from hocwacht.services.delivery.delivery_executor import (
 )
 from hocwacht.services.delivery.delivery_scheduler import enqueue_due_deliveries
 from hocwacht.services.delivery.outbox_dispatcher import dispatch_pending
+from hocwacht.services.storage.factory import build_storage_backend
 from hocwacht.workers.celery_app import celery
 
 logger = structlog.get_logger(__name__)
@@ -86,6 +87,7 @@ async def _execute_delivery(delivery_id: str) -> dict[str, str]:
 
     settings = get_settings()
     encryption = encryption_service_for_key(settings.encryption_key.get_secret_value())
+    storage = build_storage_backend(settings)
     engine = build_engine(settings)
     try:
         session_factory = build_session_factory(engine)
@@ -99,6 +101,7 @@ async def _execute_delivery(delivery_id: str) -> dict[str, str]:
                 settings=settings,
                 encryption=encryption,
                 client=client,
+                storage=storage,
             )
             return {
                 "status": result.status,
@@ -106,4 +109,5 @@ async def _execute_delivery(delivery_id: str) -> dict[str, str]:
                 "outcome": result.outcome or "",
             }
     finally:
+        await storage.close()
         await engine.dispose()

@@ -104,6 +104,41 @@ class InvalidWebhookPayloadError(HocwachtError):
         super().__init__(message, code="invalid_payload", status_code=400, **kwargs)
 
 
+class StorageUnavailableError(HocwachtError):
+    """Object storage could not complete an operation the request depends on."""
+
+    def __init__(
+        self,
+        message: str = "Object storage is unavailable",
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(message, code="storage_unavailable", status_code=503, **kwargs)
+
+
+class PayloadUnavailableError(HocwachtError):
+    """The stored payload was purged or no longer matches its checksum."""
+
+    def __init__(
+        self,
+        message: str = "Event payload is no longer available",
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(message, code="payload_unavailable", status_code=410, **kwargs)
+
+
+class DownloadTokenError(HocwachtError):
+    """A payload download token is missing, invalid, or expired."""
+
+    def __init__(
+        self,
+        message: str = "Download link is invalid or expired",
+        *,
+        code: str = "invalid_download_token",
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(message, code=code, status_code=403, **kwargs)
+
+
 def _error_payload(request: Request, detail: Any, code: str) -> dict[str, Any]:
     return {
         "detail": detail,

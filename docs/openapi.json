@@ -1278,6 +1278,151 @@
         }
       }
     },
+    "/v1/events/{event_id}/payload": {
+      "get": {
+        "tags": [
+          "events"
+        ],
+        "summary": "Describe how an event payload is stored",
+        "description": "Return payload metadata, plus the inline payload for small events.",
+        "operationId": "get_event_payload_v1_events__event_id__payload_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "event_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Event Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EventPayloadMetadata"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/events/{event_id}/payload/download": {
+      "get": {
+        "tags": [
+          "events"
+        ],
+        "summary": "Create a short-lived payload download link",
+        "description": "Authorize the caller, then mint a short-lived download capability.\n\nTenant authorization always happens before a URL is generated.  The\nstreaming mode exists because SeaweedFS does not enforce presigned expiry;\noperators can still opt into direct presigned URLs.",
+        "operationId": "download_event_payload_v1_events__event_id__payload_download_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "event_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Event Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EventPayloadDownload"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/events/{event_id}/payload/content": {
+      "get": {
+        "tags": [
+          "events"
+        ],
+        "summary": "Stream a payload using a download token",
+        "description": "Validate the capability token and stream the immutable payload bytes.",
+        "operationId": "stream_event_payload_v1_events__event_id__payload_content_get",
+        "parameters": [
+          {
+            "name": "event_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Event Id"
+            }
+          },
+          {
+            "name": "token",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "title": "Token"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/events/{event_id}/replay": {
       "post": {
         "tags": [
@@ -2767,6 +2912,22 @@
           "payload": {
             "title": "Payload"
           },
+          "payload_storage_type": {
+            "type": "string",
+            "title": "Payload Storage Type",
+            "default": "inline"
+          },
+          "payload_checksum": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Payload Checksum"
+          },
           "payload_preview": {
             "type": "string",
             "title": "Payload Preview"
@@ -2915,6 +3076,11 @@
             "type": "string",
             "title": "Status"
           },
+          "payload_storage_type": {
+            "type": "string",
+            "title": "Payload Storage Type",
+            "default": "inline"
+          },
           "payload_preview": {
             "type": "string",
             "title": "Payload Preview"
@@ -2943,6 +3109,122 @@
         ],
         "title": "EventListItem",
         "description": "Event summary used by the list endpoint.\n\nOnly a bounded payload preview is returned; operators can fetch the detail\nendpoint when they need the full stored JSON."
+      },
+      "EventPayloadDownload": {
+        "properties": {
+          "url": {
+            "type": "string",
+            "title": "Url"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "stream",
+              "presigned"
+            ],
+            "title": "Mode"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Expires At"
+          },
+          "expires_in_seconds": {
+            "type": "integer",
+            "title": "Expires In Seconds"
+          }
+        },
+        "type": "object",
+        "required": [
+          "url",
+          "mode",
+          "expires_at",
+          "expires_in_seconds"
+        ],
+        "title": "EventPayloadDownload",
+        "description": "Short-lived download link for a stored payload object."
+      },
+      "EventPayloadMetadata": {
+        "properties": {
+          "event_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Event Id"
+          },
+          "storage_type": {
+            "type": "string",
+            "title": "Storage Type"
+          },
+          "content_type": {
+            "type": "string",
+            "title": "Content Type",
+            "default": "application/json"
+          },
+          "size_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Size Bytes"
+          },
+          "checksum": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Checksum"
+          },
+          "object_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Object Key"
+          },
+          "preview": {
+            "type": "string",
+            "title": "Preview"
+          },
+          "preview_truncated": {
+            "type": "boolean",
+            "title": "Preview Truncated"
+          },
+          "downloadable": {
+            "type": "boolean",
+            "title": "Downloadable"
+          },
+          "payload": {
+            "anyOf": [
+              {},
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Payload"
+          }
+        },
+        "type": "object",
+        "required": [
+          "event_id",
+          "storage_type",
+          "preview",
+          "preview_truncated",
+          "downloadable"
+        ],
+        "title": "EventPayloadMetadata",
+        "description": "Where an event payload lives and how to read it.\n\nInline events include the full parsed payload.  Object-backed and purged\nevents include only the bounded preview stored in Postgres."
       },
       "EventReplayRequest": {
         "properties": {

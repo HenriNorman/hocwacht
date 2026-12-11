@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict jvI1t887XRhdHpyQo1Dm9uCnaNN3JmrzZP3PiCCeMz6kM6wrV62QPcmk3Gte2X3
+\restrict dXfqO3GXinH7gpDgNOgLA5JTlIvRghlZrjhcFE6eyXbm4WqPkjgEo7WYBuG9uE5
 
 -- Dumped from database version 16.15
 -- Dumped by pg_dump version 16.15
@@ -183,7 +183,11 @@ CREATE TABLE public.events (
     raw_body bytea NOT NULL,
     status character varying(32) DEFAULT 'received'::character varying NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
-    updated_at timestamp with time zone DEFAULT now() NOT NULL
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    payload_storage_type character varying(16) DEFAULT 'inline'::character varying NOT NULL,
+    payload_object_key character varying(1024),
+    payload_checksum character varying(64),
+    payload_size_bytes bigint
 );
 
 
@@ -199,7 +203,8 @@ CREATE TABLE public.organizations (
     slug character varying(100) NOT NULL,
     is_active boolean DEFAULT true NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
-    updated_at timestamp with time zone DEFAULT now() NOT NULL
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    payload_retention_days integer
 );
 
 
@@ -616,6 +621,13 @@ CREATE INDEX ix_events_org_id_created_at ON public.events USING btree (org_id, c
 
 
 --
+-- Name: ix_events_org_id_payload_storage_type_created_at; Type: INDEX; Schema: public; Owner: postgres
+--
+
+CREATE INDEX ix_events_org_id_payload_storage_type_created_at ON public.events USING btree (org_id, payload_storage_type, created_at);
+
+
+--
 -- Name: ix_events_source_id; Type: INDEX; Schema: public; Owner: postgres
 --
 
@@ -931,5 +943,5 @@ ALTER TABLE ONLY public.users
 -- PostgreSQL database dump complete
 --
 
-\unrestrict jvI1t887XRhdHpyQo1Dm9uCnaNN3JmrzZP3PiCCeMz6kM6wrV62QPcmk3Gte2X3
+\unrestrict dXfqO3GXinH7gpDgNOgLA5JTlIvRghlZrjhcFE6eyXbm4WqPkjgEo7WYBuG9uE5
 

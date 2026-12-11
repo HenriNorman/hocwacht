@@ -20,6 +20,7 @@ from hocwacht.api.deps import (
     DbSession,
     EncryptionDep,
     RedisClient,
+    StorageDep,
 )
 from hocwacht.core.exceptions import (
     InvalidWebhookPayloadError,
@@ -35,8 +36,10 @@ from hocwacht.schemas.event import WebhookAccepted
 from hocwacht.services.audit import audit_service
 from hocwacht.services.audit.audit_service import AuditAction
 from hocwacht.services.ingestion import idempotency, providers
+from hocwacht.services.ingestion.payload_storage import persist_event_payload
 from hocwacht.services.routing import event_router, rule_cache
 from hocwacht.services.sources import source_service
+from hocwacht.services.storage.backend import StorageBackend, StorageError
 
 router = APIRouter(prefix="/webhooks", tags=["webhooks"])
 
@@ -76,6 +79,7 @@ async def receive_webhook(
     redis: RedisClient,
     settings: AppSettings,
     encryption: EncryptionDep,
+    storage: StorageDep,
     response: Response,
 ) -> WebhookAccepted:
     """Verify, normalise, deduplicate, and durably store a webhook event.
@@ -142,6 +146,7 @@ async def receive_webhook(
         status="received",
     )
 
+    uploaded_key: str | None = None
     try:
         event_repo.add(session, event)
         await session.flush()
@@ -166,6 +171,15 @@ async def receive_webhook(
                 exc_info=True,
             )
 
+        # Decide storage after routing so matching rules still see the full
+        # payload, then commit only a bounded preview for large events.
+        uploaded_key = await persist_event_payload(
+            event=event,
+            raw_body=raw_body,
+            storage=storage,
+            settings=settings,
+        )
+
         audit_service.record_source(
             session,
             org_id=org_id,
@@ -177,6 +191,7 @@ async def receive_webhook(
                 "event_type": event.event_type,
                 "provider": event.provider,
                 "external_event_id": event.external_event_id,
+                "payload_storage_type": event.payload_storage_type,
             },
             request_id=get_request_id(),
         )
@@ -185,6 +200,7 @@ async def receive_webhook(
         # The database unique index is the final authority.  Another request
         # inserted the same event between our lookup and this insert.
         await session.rollback()
+        await _delete_uploaded_payload(storage, uploaded_key)
         existing = await event_repo.get_by_idempotency_key(
             session, org_id, event_source_id, idempotency_key
         )
@@ -193,12 +209,27 @@ async def receive_webhook(
         response.status_code = status.HTTP_200_OK
         return WebhookAccepted(event_id=existing.id, status="duplicate")
     except Exception:
+        await _delete_uploaded_payload(storage, uploaded_key)
         await idempotency.release_event(
             redis, org_id=org_id, source_id=event_source_id, key=idempotency_key
         )
         raise
 
     return WebhookAccepted(event_id=event.id, status="accepted")
+
+
+async def _delete_uploaded_payload(storage: StorageBackend, key: str | None) -> None:
+    """Best-effort cleanup of an object whose transaction did not commit.
+
+    A crash between upload and commit can still leave an orphan; retention
+    reconciles unreferenced objects after a grace period.
+    """
+    if key is None:
+        return
+    try:
+        await storage.delete_object(key)
+    except StorageError:
+        logger.warning("payload_orphan_cleanup_failed", object_key=key, exc_info=True)
 
 
 async def _read_body(request: Request, limit: int) -> bytes:

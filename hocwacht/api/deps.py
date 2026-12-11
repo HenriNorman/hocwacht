@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from hocwacht.core.config import Settings
 from hocwacht.core.encryption import EncryptionService, encryption_service_for_key
 from hocwacht.core.exceptions import HocwachtError
+from hocwacht.services.storage.backend import StorageBackend
 
 _DEPENDENCY_UNAVAILABLE = "A required application dependency is not available"
 
@@ -69,6 +70,18 @@ def get_s3_client(request: Request) -> BaseClient:
     return client
 
 
+def get_storage_backend(request: Request) -> StorageBackend:
+    """Return the application-wide payload storage backend."""
+    backend = getattr(request.app.state, "storage_backend", None)
+    if backend is None:
+        raise HocwachtError(
+            _DEPENDENCY_UNAVAILABLE,
+            code="dependency_unavailable",
+            status_code=503,
+        )
+    return backend
+
+
 def get_encryption_service(settings: AppSettings) -> EncryptionService:
     """Return an AES-GCM service bound to the configured key."""
     return encryption_service_for_key(settings.encryption_key.get_secret_value())
@@ -78,6 +91,7 @@ def get_encryption_service(settings: AppSettings) -> EncryptionService:
 DbSession = Annotated[AsyncSession, Depends(get_db_session)]
 RedisClient = Annotated[Redis, Depends(get_redis_client)]
 S3Client = Annotated[BaseClient, Depends(get_s3_client)]
+StorageDep = Annotated[StorageBackend, Depends(get_storage_backend)]
 AppSettings = Annotated[Settings, Depends(get_app_settings)]
 EncryptionDep = Annotated[EncryptionService, Depends(get_encryption_service)]
 

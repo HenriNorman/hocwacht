@@ -24,5 +24,7 @@ def test_beat_runs_the_outbox_dispatcher_and_retry_scanner() -> None:
     schedules = celery.conf.beat_schedule
     assert "dispatch-outbox" in schedules
     assert "scan-deliveries" in schedules
+    assert "purge-payloads" in schedules
     assert schedules["dispatch-outbox"]["task"] == "hocwacht.dispatch_outbox"
     assert schedules["scan-deliveries"]["task"] == "hocwacht.scan_deliveries"
+    assert schedules["purge-payloads"]["task"] == "hocwacht.purge_payloads"

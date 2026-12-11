@@ -48,6 +48,7 @@ from sqlalchemy.pool import NullPool
 
 from hocwacht.core.config import Settings, get_settings
 from hocwacht.main import create_app
+from hocwacht.services.storage.local import LocalFSBackend
 from tests.harness.tenancy import Tenant, create_tenant
 
 
@@ -193,8 +194,14 @@ def test_settings() -> Settings:
 
 
 @pytest.fixture
-def app(test_settings: Settings) -> FastAPI:
-    return create_app(test_settings)
+def storage(tmp_path: Path) -> LocalFSBackend:
+    """Use a filesystem backend so payload tests never need SeaweedFS."""
+    return LocalFSBackend(tmp_path / "payloads")
+
+
+@pytest.fixture
+def app(test_settings: Settings, storage: LocalFSBackend) -> FastAPI:
+    return create_app(test_settings, storage_backend=storage)
 
 
 @pytest.fixture

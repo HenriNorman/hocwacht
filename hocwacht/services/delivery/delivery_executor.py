@@ -48,7 +48,11 @@ from hocwacht.models.delivery import (
 )
 from hocwacht.models.delivery_attempt import DeliveryAttempt
 from hocwacht.models.destination import Destination
-from hocwacht.models.event import Event
+from hocwacht.models.event import (
+    PAYLOAD_STORAGE_OBJECT,
+    PAYLOAD_STORAGE_PURGED,
+    Event,
+)
 from hocwacht.repositories import dead_letter_repo
 from hocwacht.services.audit import audit_service
 from hocwacht.services.audit.audit_service import AuditAction
@@ -60,6 +64,12 @@ from hocwacht.services.delivery.failure_classification import (
 )
 from hocwacht.services.delivery.retry_policy import next_retry_at
 from hocwacht.services.destinations import destination_service
+from hocwacht.services.storage.backend import (
+    StorageBackend,
+    StorageError,
+    StorageObjectNotFound,
+    sha256_hex,
+)
 from hocwacht.utils.time import ensure_utc, utcnow
 
 _TERMINAL_STATUSES = frozenset(
@@ -88,6 +98,7 @@ async def execute_delivery(
     settings: Settings,
     encryption: EncryptionService,
     client: httpx.AsyncClient | None = None,
+    storage: StorageBackend | None = None,
     now: datetime | None = None,
 ) -> DeliveryExecutionResult:
     """Claim and execute a delivery, recording exactly one attempt."""
@@ -124,8 +135,8 @@ async def execute_delivery(
     started_clock = time.perf_counter()
     try:
         try:
-            request_headers, body = _build_request(
-                delivery, event, destination, encryption
+            request_headers, body = await _build_request(
+                delivery, event, destination, encryption, storage
             )
         except PoisonDeliveryError as exc:
             return await _record_poison(
@@ -326,11 +337,12 @@ async def _claim(
     return delivery
 
 
-def _build_request(
+async def _build_request(
     delivery: Delivery,
     event: Event,
     destination: Destination,
     encryption: EncryptionService,
+    storage: StorageBackend | None,
 ) -> tuple[dict[str, str], bytes]:
     """Build headers and the canonical JSON body for the outbound request."""
     try:
@@ -355,6 +367,12 @@ def _build_request(
             headers.pop(existing)
         headers[name] = value
 
+    if event.payload_storage_type == PAYLOAD_STORAGE_PURGED:
+        raise PoisonDeliveryError("Event payload was purged by the retention policy")
+
+    if event.payload_storage_type == PAYLOAD_STORAGE_OBJECT:
+        return headers, await _read_stored_payload(event, storage)
+
     try:
         body = json.dumps(
             event.payload, separators=(",", ":"), ensure_ascii=False, default=str
@@ -362,6 +380,26 @@ def _build_request(
     except (TypeError, ValueError) as exc:
         raise PoisonDeliveryError("Event payload is not JSON serialisable") from exc
     return headers, body
+
+
+async def _read_stored_payload(event: Event, storage: StorageBackend | None) -> bytes:
+    """Read the immutable object and verify its checksum before replaying it."""
+    if storage is None:
+        raise PoisonDeliveryError("Event payload storage is not configured")
+    key = event.payload_object_key
+    if not key:
+        raise PoisonDeliveryError("Event payload object key is missing")
+
+    try:
+        body = await storage.get_object(key)
+    except StorageObjectNotFound as exc:
+        raise PoisonDeliveryError("Event payload object is missing") from exc
+    except StorageError as exc:
+        raise PoisonDeliveryError("Event payload object could not be read") from exc
+
+    if event.payload_checksum and sha256_hex(body) != event.payload_checksum:
+        raise PoisonDeliveryError("Event payload checksum mismatch")
+    return body
 
 
 def _add_attempt(

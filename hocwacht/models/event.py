@@ -7,6 +7,7 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy import (
+    BigInteger,
     DateTime,
     ForeignKey,
     Index,
@@ -20,6 +21,13 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from hocwacht.db.base import Base
 from hocwacht.db.mixins import TimestampMixin, UUIDPrimaryKeyMixin
+
+# How the event payload is stored.  ``inline`` keeps the full JSON in Postgres;
+# ``object`` keeps only metadata and a preview in Postgres; ``purged`` means the
+# object was removed by the retention task and only the preview remains.
+PAYLOAD_STORAGE_INLINE = "inline"
+PAYLOAD_STORAGE_OBJECT = "object"
+PAYLOAD_STORAGE_PURGED = "purged"
 
 
 class Event(Base, UUIDPrimaryKeyMixin, TimestampMixin):
@@ -63,6 +71,17 @@ class Event(Base, UUIDPrimaryKeyMixin, TimestampMixin):
     idempotency_key: Mapped[str] = mapped_column(String(255), nullable=False)
     payload: Mapped[Any] = mapped_column(JSONB, nullable=False)
     raw_body: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    # Payload storage metadata.  ``payload`` above holds the full parsed JSON
+    # for inline events and a bounded preview string for object-backed events.
+    payload_storage_type: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default=PAYLOAD_STORAGE_INLINE,
+        server_default=text("'inline'"),
+    )
+    payload_object_key: Mapped[str | None] = mapped_column(String(1024), nullable=True)
+    payload_checksum: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    payload_size_bytes: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     status: Mapped[str] = mapped_column(
         String(32),
         nullable=False,

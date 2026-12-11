@@ -3,21 +3,32 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Header, Query, Response, status
+from fastapi import APIRouter, Header, Query, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from hocwacht.api.auth import PrincipalDep
-from hocwacht.api.deps import AppSettings, DbSession
+from hocwacht.api.deps import AppSettings, DbSession, StorageDep
 from hocwacht.api.v1.endpoints.deliveries import to_delivery_read
 from hocwacht.core.config import Settings
-from hocwacht.core.exceptions import HocwachtError, NotFoundError
+from hocwacht.core.exceptions import (
+    DownloadTokenError,
+    HocwachtError,
+    NotFoundError,
+    PayloadUnavailableError,
+    StorageUnavailableError,
+)
 from hocwacht.core.policy import Permission, require_permission
 from hocwacht.models.delivery import DELIVERY_STATUS_DEAD_LETTERED
-from hocwacht.models.event import Event
+from hocwacht.models.event import (
+    PAYLOAD_STORAGE_INLINE,
+    PAYLOAD_STORAGE_OBJECT,
+    PAYLOAD_STORAGE_PURGED,
+    Event,
+)
 from hocwacht.repositories import (
     dead_letter_repo,
     delivery_attempt_repo,
@@ -32,12 +43,24 @@ from hocwacht.schemas.event import (
     EventDetail,
     EventList,
     EventListItem,
+    EventPayloadDownload,
+    EventPayloadMetadata,
     EventReplayRequest,
     EventTestDeliveryRequest,
 )
 from hocwacht.services.replay import replay_service
+from hocwacht.services.storage import (
+    issue_download_token,
+    sha256_hex,
+    verify_download_token,
+)
+from hocwacht.services.storage.backend import (
+    PAYLOAD_CONTENT_TYPE,
+    StorageError,
+    StorageObjectNotFound,
+)
 from hocwacht.utils.cursor import decode_event_cursor, encode_event_cursor
-from hocwacht.utils.time import ensure_utc
+from hocwacht.utils.time import ensure_utc, utcnow
 
 router = APIRouter(prefix="/events", tags=["events"])
 
@@ -58,10 +81,43 @@ def _preview(payload: object, limit: int) -> tuple[str, bool, int]:
     return encoded[:limit].decode("utf-8", errors="ignore"), True, len(encoded)
 
 
-def _to_list_item(event: Event, settings: Settings) -> EventListItem:
-    preview, truncated, size = _preview(
+def _event_is_object_backed(event: Event) -> bool:
+    return event.payload_storage_type in {
+        PAYLOAD_STORAGE_OBJECT,
+        PAYLOAD_STORAGE_PURGED,
+    }
+
+
+def _event_preview(event: Event, settings: Settings) -> tuple[str, bool]:
+    """Return the bounded preview for any storage type."""
+    if _event_is_object_backed(event):
+        stored = event.payload
+        if isinstance(stored, str):
+            return stored, True
+        return (
+            json.dumps(stored, separators=(",", ":"), ensure_ascii=False, default=str),
+            True,
+        )
+    preview, truncated, _size = _preview(
         event.payload, settings.event_payload_preview_bytes
     )
+    return preview, truncated
+
+
+def _event_size_bytes(event: Event, settings: Settings) -> int:
+    """Return the received payload size, falling back for pre-Feature-8 rows."""
+    if event.payload_size_bytes is not None:
+        return event.payload_size_bytes
+    if _event_is_object_backed(event):
+        return len(event.raw_body or b"")
+    _preview_text, _truncated, size = _preview(
+        event.payload, settings.event_payload_preview_bytes
+    )
+    return size
+
+
+def _to_list_item(event: Event, settings: Settings) -> EventListItem:
+    preview, truncated = _event_preview(event, settings)
     return EventListItem(
         id=event.id,
         source_id=event.source_id,
@@ -71,9 +127,10 @@ def _to_list_item(event: Event, settings: Settings) -> EventListItem:
         occurred_at=event.occurred_at,
         received_at=event.created_at,
         status=event.status,
+        payload_storage_type=event.payload_storage_type or PAYLOAD_STORAGE_INLINE,
         payload_preview=preview,
         payload_truncated=truncated,
-        payload_size_bytes=size,
+        payload_size_bytes=_event_size_bytes(event, settings),
     )
 
 
@@ -219,9 +276,8 @@ async def get_event(
         raise NotFoundError("Event not found")
 
     deliveries = await _delivery_summaries(session, principal.org_id, event_id)
-    preview, truncated, size = _preview(
-        event.payload, settings.event_payload_preview_bytes
-    )
+    preview, truncated = _event_preview(event, settings)
+    size = _event_size_bytes(event, settings)
     return EventDetail(
         id=event.id,
         source_id=event.source_id,
@@ -232,10 +288,16 @@ async def get_event(
         received_at=event.created_at,
         status=event.status,
         payload=event.payload,
+        payload_storage_type=event.payload_storage_type or PAYLOAD_STORAGE_INLINE,
+        payload_checksum=event.payload_checksum,
         payload_preview=preview,
         payload_truncated=truncated,
         payload_size_bytes=size,
-        raw_body_size_bytes=len(event.raw_body or b""),
+        raw_body_size_bytes=(
+            event.payload_size_bytes
+            if event.payload_size_bytes is not None
+            else len(event.raw_body or b"")
+        ),
         deliveries=deliveries,
         delivery_count=len(deliveries),
         attempt_count=sum(delivery.attempt_count for delivery in deliveries),
@@ -263,6 +325,148 @@ async def list_event_deliveries(
 
     items = await _delivery_summaries(session, principal.org_id, event_id)
     return EventDeliveryList(items=items, total=len(items))
+
+
+@router.get(
+    "/{event_id}/payload",
+    response_model=EventPayloadMetadata,
+    summary="Describe how an event payload is stored",
+)
+async def get_event_payload(
+    event_id: UUID,
+    principal: PrincipalDep,
+    session: DbSession,
+    settings: AppSettings,
+) -> EventPayloadMetadata:
+    """Return payload metadata, plus the inline payload for small events."""
+    require_permission(principal, Permission.READ)
+
+    event = await event_repo.get_for_org(session, principal.org_id, event_id)
+    if event is None:
+        raise NotFoundError("Event not found")
+
+    storage_type = event.payload_storage_type or PAYLOAD_STORAGE_INLINE
+    preview, truncated = _event_preview(event, settings)
+    return EventPayloadMetadata(
+        event_id=event.id,
+        storage_type=storage_type,
+        size_bytes=_event_size_bytes(event, settings),
+        checksum=event.payload_checksum,
+        object_key=event.payload_object_key,
+        preview=preview,
+        preview_truncated=truncated,
+        downloadable=bool(event.payload_object_key),
+        payload=event.payload if storage_type == PAYLOAD_STORAGE_INLINE else None,
+    )
+
+
+@router.get(
+    "/{event_id}/payload/download",
+    response_model=EventPayloadDownload,
+    summary="Create a short-lived payload download link",
+)
+async def download_event_payload(
+    event_id: UUID,
+    request: Request,
+    principal: PrincipalDep,
+    session: DbSession,
+    settings: AppSettings,
+    storage: StorageDep,
+) -> EventPayloadDownload:
+    """Authorize the caller, then mint a short-lived download capability.
+
+    Tenant authorization always happens before a URL is generated.  The
+    streaming mode exists because SeaweedFS does not enforce presigned expiry;
+    operators can still opt into direct presigned URLs.
+    """
+    require_permission(principal, Permission.READ)
+
+    event = await event_repo.get_for_org(session, principal.org_id, event_id)
+    if event is None:
+        raise NotFoundError("Event not found")
+    if event.payload_storage_type == PAYLOAD_STORAGE_PURGED:
+        raise PayloadUnavailableError(
+            "Event payload was purged by the retention policy"
+        )
+
+    key = event.payload_object_key
+    if not key:
+        raise NotFoundError("Event payload is stored inline and has no download")
+
+    ttl = settings.payload_download_ttl_seconds
+    if settings.payload_download_mode == "presigned":
+        try:
+            url = await storage.presign_get(key, expires_in=ttl)
+        except StorageError as exc:
+            raise StorageUnavailableError(
+                "Could not create a payload download link"
+            ) from exc
+        mode = "presigned"
+    else:
+        token = issue_download_token(
+            secret=settings.secret_key.get_secret_value(),
+            org_id=principal.org_id,
+            event_id=event.id,
+            ttl_seconds=ttl,
+        )
+        url = str(
+            request.url_for(
+                "stream_event_payload", event_id=str(event.id)
+            ).include_query_params(token=token)
+        )
+        mode = "stream"
+
+    return EventPayloadDownload(
+        url=url,
+        mode=mode,
+        expires_at=utcnow() + timedelta(seconds=ttl),
+        expires_in_seconds=ttl,
+    )
+
+
+@router.get(
+    "/{event_id}/payload/content",
+    response_class=Response,
+    summary="Stream a payload using a download token",
+)
+async def stream_event_payload(
+    event_id: UUID,
+    token: Annotated[str, Query(min_length=1)],
+    session: DbSession,
+    settings: AppSettings,
+    storage: StorageDep,
+) -> Response:
+    """Validate the capability token and stream the immutable payload bytes."""
+    claims = verify_download_token(
+        secret=settings.secret_key.get_secret_value(), token=token
+    )
+    if claims.event_id != event_id:
+        raise DownloadTokenError()
+
+    event = await event_repo.get_for_org(session, claims.org_id, event_id)
+    if event is None or not event.payload_object_key:
+        raise NotFoundError("Event payload is not available")
+
+    try:
+        data = await storage.get_object(event.payload_object_key)
+    except StorageObjectNotFound as exc:
+        raise PayloadUnavailableError("Event payload object is missing") from exc
+    except StorageError as exc:
+        raise StorageUnavailableError(
+            "Could not read the stored event payload"
+        ) from exc
+
+    if event.payload_checksum and sha256_hex(data) != event.payload_checksum:
+        raise PayloadUnavailableError("Event payload checksum mismatch")
+
+    return Response(
+        content=data,
+        media_type=PAYLOAD_CONTENT_TYPE,
+        headers={
+            "Content-Disposition": f'attachment; filename="{event.id}.json"',
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 @router.post(

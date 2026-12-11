@@ -204,8 +204,8 @@ supply or spoof an organization.
   back too.
 - **Raw payload storage**: `raw_body` preserves replay fidelity and `payload`
   holds the normalised JSON. Payloads are capped per source, so inline storage
-  stays bounded; object storage can be introduced later without changing the
-  API.
+  stays bounded. Feature 8 moves large payloads to object storage while keeping
+  the same API.
 
 Example generic signature in Python:
 
@@ -451,6 +451,72 @@ Event inspection and replay permissions:
 | List/get events and their delivery history | `read` |
 | Replay an event or request a test delivery | `replay:execute` |
 
+### Feature 8 — Object storage for large payloads
+
+Large webhook payloads are written to SeaweedFS (or any S3-compatible store).
+Postgres keeps only metadata and a bounded preview, so list and detail responses
+stay small while replay and raw download still return the exact received bytes.
+
+- **Schema** (`alembic/versions/000007_payload_storage.py`):
+  - `events.payload_storage_type` — `inline`, `object`, or `purged`.
+  - `events.payload_object_key`, `events.payload_checksum`,
+    `events.payload_size_bytes` — object location, SHA-256 of the raw bytes, and
+    received size.
+  - `organizations.payload_retention_days` — nullable per-tenant retention
+    override; `NULL` uses the global default and `0` disables purging.
+  - `ix_events_org_id_payload_storage_type_created_at` backs retention scans.
+- **Threshold**: payloads `> HOCWACHT_PAYLOAD_OBJECT_THRESHOLD_BYTES`
+  (default `65536`) are object-backed; smaller payloads stay inline with the
+  full parsed JSON in `events.payload`.
+- **Immutability**: object keys are
+  `hocwacht/{org_id}/{yyyy}/{mm}/{dd}/{event_id}.json`, derived from the event
+  ID and `events.created_at`, so an event's original bytes are never
+  overwritten. Replay reads the object; it never rewrites it.
+- **Ingestion** uploads before commit. On upload failure the request returns
+  `503 storage_unavailable`, the event is not committed, and the idempotency
+  claim is released so the provider can retry. If the transaction later fails,
+  the just-uploaded object is deleted on a best-effort basis; a crash between
+  upload and commit leaves an orphan that retention reconciles.
+- **Previews**: object-backed events store a UTF-8-safe preview capped by
+  `HOCWACHT_EVENT_PAYLOAD_PREVIEW_BYTES` and set `raw_body = b""`. Routing still
+  evaluates the full parsed payload before it is truncated.
+- **Replay**: the delivery executor reads the stored object, verifies its
+  SHA-256 against `payload_checksum`, and sends those exact bytes. A missing,
+  corrupt, or purged payload is dead-lettered as poison instead of sending bad
+  data.
+- **Payload metadata** (`GET /v1/events/{event_id}/payload`): returns storage
+  type, size, checksum, object key, preview, and `downloadable`. Inline events
+  also include the parsed `payload`; object-backed and purged events do not.
+- **Download** (`GET /v1/events/{event_id}/payload/download`): checks tenant
+  authorization first, then returns a short-lived link
+  (`HOCWACHT_PAYLOAD_DOWNLOAD_TTL_SECONDS`, default `60`). In the default
+  `stream` mode the URL is `/v1/events/{id}/payload/content?token=...` and the
+  API streams the object after validating an HMAC capability token.
+  `HOCWACHT_PAYLOAD_DOWNLOAD_MODE=presigned` instead signs a direct S3 URL. The
+  streaming default exists because **SeaweedFS does not enforce presigned URL
+  expiry**; use presigning only with a store that does. Inline events return
+  `404`; purged events return `410 payload_unavailable`; cross-org access
+  returns `404`.
+- **Retention**: the `hocwacht.purge_payloads` Beat task runs every
+  `HOCWACHT_PAYLOAD_RETENTION_INTERVAL_SECONDS` (default one day). It uses each
+  organization's retention window, deletes only that org's expired objects,
+  marks the events `purged` (keeping preview, checksum, and size), and removes
+  unreferenced objects older than `HOCWACHT_PAYLOAD_ORPHAN_GRACE_SECONDS`.
+- **Local tests**: `LocalFSBackend` stores payloads under a temporary directory,
+  so the whole suite runs without SeaweedFS. The Docker bucket bootstrap uses
+  `weed shell` (`s3.bucket.create`) instead of an S3 PUT.
+- **Backends**: `S3Backend` (boto3, path-style SigV4) and `LocalFSBackend`.
+  `HOCWACHT_PAYLOAD_STORAGE_BACKEND=local` selects the filesystem backend.
+  `HOCWACHT_S3_PUBLIC_ENDPOINT_URL` signs presigned URLs for an externally
+  reachable host while uploads and reads keep using the internal endpoint.
+
+Payload storage permissions:
+
+| Operation | Permission |
+| --- | --- |
+| Read payload metadata | `read` |
+| Create a download link or stream the payload | `read` |
+
 ### Continuous integration
 
 `.github/workflows/ci.yml` runs on every push and pull request:
@@ -459,7 +525,7 @@ Event inspection and replay permissions:
 | --- | --- |
 | `lint` | Ruff check + format check over `hocwacht`, `tests`, `alembic`, and `scripts` (pinned version for local/CI parity). |
 | `test` | Pytest on Python 3.14 against a PostgreSQL 16 service; the test database is created and migrated automatically. |
-| `docker-smoke` | Builds the Compose stack with the `smoke` profile, waits for `/health`, asserts `/health/ready` is `200`, verifies `X-Request-ID` echo, bootstraps a tenant and resolves it via `/v1/principal`, runs `scripts/smoke_feature3.py` (source secret-once, ETag `428`/`412`, destination SSRF rejection, header redaction, soft delete, audit rows), runs `scripts/smoke_feature4.py` (signed webhook `202`, duplicate `200`, invalid signature `401`, malformed JSON `400`, non-JSON `415`, oversize `413`, event/audit rows), runs `scripts/smoke_feature5.py` (two-rule fan-out, duplicate suppression, rule ETag `428`/`412`/`200`), waits for the worker to deliver both routed events to the mock destination, runs `scripts/smoke_feature6.py` (500→500→200 success, permanent 400 failure, exhausted retries → dead-letter, ordered attempts, dead-letter retry and dismiss), runs `scripts/smoke_feature7.py` (keyset pagination, filters, event detail, replay lineage and idempotency, test-mode isolation and audit rows), and asserts readiness flips to `503` (liveness stays `200`) while Redis is stopped. |
+| `docker-smoke` | Builds the Compose stack with the `smoke` profile, waits for `/health`, asserts `/health/ready` is `200`, verifies `X-Request-ID` echo, bootstraps a tenant and resolves it via `/v1/principal`, runs `scripts/smoke_feature3.py` (source secret-once, ETag `428`/`412`, destination SSRF rejection, header redaction, soft delete, audit rows), runs `scripts/smoke_feature4.py` (signed webhook `202`, duplicate `200`, invalid signature `401`, malformed JSON `400`, non-JSON `415`, oversize `413`, event/audit rows), runs `scripts/smoke_feature5.py` (two-rule fan-out, duplicate suppression, rule ETag `428`/`412`/`200`), waits for the worker to deliver both routed events to the mock destination, runs `scripts/smoke_feature6.py` (500→500→200 success, permanent 400 failure, exhausted retries → dead-letter, ordered attempts, dead-letter retry and dismiss), runs `scripts/smoke_feature7.py` (keyset pagination, filters, event detail, replay lineage and idempotency, test-mode isolation and audit rows), runs `scripts/smoke_feature8.py` (5 MiB webhook stored in SeaweedFS, object metadata, streamed download, checksum-verified replay, cross-org denial), asserts the stored event metadata in Postgres, and asserts readiness flips to `503` (liveness stays `200`) while Redis is stopped. |
 
 ---
 
@@ -489,8 +555,8 @@ Services and default ports:
 | `flower` | `5555` | Celery monitoring |
 
 Auxiliary containers run once: `migrate` applies Alembic migrations and
-`createbucket-seaweed` creates the payload bucket. `docker compose ps` shows
-their exit status.
+`createbucket-seaweed` creates the payload bucket with `weed shell`.
+`docker compose ps` shows their exit status.
 
 Verify the API:
 
@@ -598,6 +664,17 @@ Optional variables (with defaults) include `HOCWACHT_ENVIRONMENT`,
 `HOCWACHT_DELIVERY_QUEUE_LEASE_SECONDS` (default `60`). See `.env.example` for
 the full set.
 
+Payload storage adds `HOCWACHT_S3_PUBLIC_ENDPOINT_URL` (optional),
+`HOCWACHT_PAYLOAD_STORAGE_BACKEND` (`s3` or `local`),
+`HOCWACHT_PAYLOAD_LOCAL_PATH`, `HOCWACHT_PAYLOAD_STORAGE_TIMEOUT_SECONDS`
+(default `10`), `HOCWACHT_PAYLOAD_OBJECT_THRESHOLD_BYTES` (default `65536`),
+`HOCWACHT_PAYLOAD_DOWNLOAD_MODE` (`stream` or `presigned`),
+`HOCWACHT_PAYLOAD_DOWNLOAD_TTL_SECONDS` (default `60`),
+`HOCWACHT_PAYLOAD_RETENTION_DAYS` (default `30`; `0` disables),
+`HOCWACHT_PAYLOAD_ORPHAN_GRACE_SECONDS` (default `3600`),
+`HOCWACHT_PAYLOAD_RETENTION_BATCH_SIZE` (default `200`), and
+`HOCWACHT_PAYLOAD_RETENTION_INTERVAL_SECONDS` (default `86400`).
+
 Missing required values produce an immediate error such as:
 
 ```text
@@ -639,6 +716,9 @@ Official Postgres image variables (`HOCWACHT_POSTGRES_DB`,
 | `GET` | `/v1/events/{event_id}/deliveries` | List an event's delivery history. |
 | `POST` | `/v1/events/{event_id}/replay` | Replay an event to one destination; supports `Idempotency-Key` and requires `replay:execute`. |
 | `POST` | `/v1/events/{event_id}/test` | Create a test delivery without contacting the destination; requires `replay:execute`. |
+| `GET` | `/v1/events/{event_id}/payload` | Describe payload storage; inline events include the parsed payload. |
+| `GET` | `/v1/events/{event_id}/payload/download` | Authorize and return a short-lived payload download link. |
+| `GET` | `/v1/events/{event_id}/payload/content` | Stream a stored payload using the signed capability token. |
 | `POST` | `/v1/routing-rules` | Create a rule that maps matching events to one destination; requires `rules:manage`. |
 | `GET` | `/v1/routing-rules` | List the caller's organization's rules ordered by priority. |
 | `GET` | `/v1/routing-rules/{rule_id}` | Get a rule. Returns an `ETag` version. |

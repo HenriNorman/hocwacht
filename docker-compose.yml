@@ -70,7 +70,7 @@ services:
       - .:/code
 
   createbucket-seaweed:
-    image: curlimages/curl:latest
+    image: chrislusf/seaweedfs:latest
     container_name: hocwacht_createbucket_seaweed
     depends_on:
       seaweedfs:
@@ -78,9 +78,11 @@ services:
     entrypoint: >
       /bin/sh -c "
       set -e;
-      echo 'Creating bucket...';
-      curl --retry 30 --retry-delay 2 --retry-connrefused -sS -o /dev/null -X PUT http://seaweedfs:8333/${HOCWACHT_S3_BUCKET_PAYLOADS:-hocwacht-payloads};
-      echo 'Bucket created.';
+      BUCKET=${HOCWACHT_S3_BUCKET_PAYLOADS:-hocwacht-payloads};
+      echo \"Ensuring SeaweedFS bucket $$BUCKET...\";
+      echo 's3.bucket.list' | weed shell -master=seaweedfs:9333 | grep -q \"$$BUCKET\" ||
+        echo \"s3.bucket.create -name $$BUCKET\" | weed shell -master=seaweedfs:9333;
+      echo 'Bucket ready.';
       exit 0;
       "
 

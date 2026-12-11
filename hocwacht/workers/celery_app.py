@@ -52,5 +52,9 @@ celery.conf.update(
             "task": "hocwacht.scan_deliveries",
             "schedule": settings.delivery_scan_interval_seconds,
         },
+        "purge-payloads": {
+            "task": "hocwacht.purge_payloads",
+            "schedule": settings.payload_retention_interval_seconds,
+        },
     },
 )

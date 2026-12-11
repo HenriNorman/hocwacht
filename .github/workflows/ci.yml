@@ -343,6 +343,43 @@ jobs:
           test "$replayed" = "1"
           test "$test_requested" = "1"
 
+      - name: Verify object storage, payload downloads, and replay fidelity
+        run: |
+          set -euo pipefail
+          key=$(docker compose exec -T api python scripts/bootstrap_org.py \
+            --org-name "CI Feature 8" \
+            --org-slug ci-feature8 \
+            --email ci-feature8@smoke.test \
+            | awk '/^API key:/ { print $3 }')
+          test -n "$key"
+
+          other=$(docker compose exec -T api python scripts/bootstrap_org.py \
+            --org-name "CI Feature 8 Other" \
+            --org-slug ci-feature8-other \
+            --email ci-feature8-other@smoke.test \
+            | awk '/^API key:/ { print $3 }')
+          test -n "$other"
+
+          python3 scripts/smoke_feature8.py "$key" --other-org-key "$other"
+
+          q() {
+            docker compose exec -T postgres psql -U postgres -d hocwacht \
+              -tAc "$1" | tr -d '[:space:]'
+          }
+          org="(SELECT id FROM organizations WHERE slug = 'ci-feature8')"
+
+          object_events=$(q "SELECT count(*) FROM events WHERE org_id = $org AND payload_storage_type = 'object'")
+          echo "object_events=$object_events"
+          test "$object_events" = "1"
+
+          bad_metadata=$(q "SELECT count(*) FROM events WHERE org_id = $org AND payload_storage_type = 'object' AND (payload_object_key IS NULL OR payload_checksum IS NULL OR length(payload_checksum) <> 64 OR payload_size_bytes <= 65536 OR payload_object_key !~ ('^hocwacht/' || org_id::text || '/') OR octet_length(raw_body) <> 0 OR jsonb_typeof(payload) <> 'string')")
+          echo "bad_metadata=$bad_metadata"
+          test "$bad_metadata" = "0"
+
+          object_key=$(q "SELECT payload_object_key FROM events WHERE org_id = $org")
+          echo "object_key=$object_key"
+          test -n "$object_key"
+
       - name: Readiness reflects a dependency outage while liveness stays green
         run: |
           set -euo pipefail

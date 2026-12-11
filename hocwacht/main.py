@@ -6,10 +6,8 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
-import boto3
 import structlog
 from botocore.client import BaseClient
-from botocore.config import Config as BotoConfig
 from fastapi import FastAPI
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -22,25 +20,19 @@ from hocwacht.core.exceptions import register_exception_handlers
 from hocwacht.core.logging import configure_logging
 from hocwacht.core.request_context import RequestContextMiddleware
 from hocwacht.db.session import build_engine, build_session_factory
+from hocwacht.services.storage.backend import StorageBackend
+from hocwacht.services.storage.factory import build_storage_backend
+from hocwacht.services.storage.s3 import build_s3_client
 
 logger = structlog.get_logger(__name__)
 
 
 def _build_s3_client(settings: Settings) -> BaseClient:
     """Create a boto3 client with short timeouts suitable for readiness."""
-    return boto3.client(
-        "s3",
-        endpoint_url=settings.s3_endpoint_url,
-        aws_access_key_id=settings.s3_access_key,
-        aws_secret_access_key=settings.s3_secret_key.get_secret_value(),
-        region_name=settings.s3_region,
-        config=BotoConfig(
-            signature_version="s3v4",
-            s3={"addressing_style": "path"},
-            connect_timeout=settings.readiness_timeout_seconds,
-            read_timeout=settings.readiness_timeout_seconds,
-            retries={"max_attempts": 0, "mode": "standard"},
-        ),
+    return build_s3_client(
+        settings,
+        timeout_seconds=settings.readiness_timeout_seconds,
+        max_attempts=0,
     )
 
 
@@ -87,6 +79,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     s3_client = _build_s3_client(settings)
     app.state.s3_client = s3_client
 
+    storage_backend: StorageBackend = getattr(
+        app.state, "storage_backend_override", None
+    ) or build_storage_backend(settings)
+    app.state.storage_backend = storage_backend
+
     logger.info("application_started")
 
     try:
@@ -101,17 +98,23 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         if close_redis is not None:
             await _close_quietly("redis", close_redis)
         await _close_quietly("postgres", engine.dispose)
+        await _close_quietly("storage", storage_backend.close)
         close_s3 = getattr(s3_client, "close", None)
         if close_s3 is not None:
             await _close_quietly("s3", close_s3)
         logger.info("application_stopped")
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    *,
+    storage_backend: StorageBackend | None = None,
+) -> FastAPI:
     """Build an isolated FastAPI application.
 
-    Tests can pass explicit settings; production calls ``create_app()`` and
-    lets the process-wide settings cache load ``HOCWACHT_*`` values.
+    Tests can pass explicit settings and a storage backend; production calls
+    ``create_app()`` and lets the process-wide settings cache load
+    ``HOCWACHT_*`` values and builds the configured backend.
     """
     resolved_settings = settings or get_settings()
     configure_logging(resolved_settings)
@@ -124,6 +127,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     app.state.settings = resolved_settings
+    app.state.storage_backend_override = storage_backend
 
     app.add_middleware(RequestContextMiddleware)
     register_exception_handlers(app)

@@ -31,6 +31,7 @@ class EventListItem(BaseModel):
     occurred_at: datetime
     received_at: datetime
     status: str
+    payload_storage_type: str = "inline"
     payload_preview: str
     payload_truncated: bool
     payload_size_bytes: int
@@ -85,6 +86,8 @@ class EventDetail(BaseModel):
     received_at: datetime
     status: str
     payload: Any
+    payload_storage_type: str = "inline"
+    payload_checksum: str | None = None
     payload_preview: str
     payload_truncated: bool
     payload_size_bytes: int
@@ -95,6 +98,34 @@ class EventDetail(BaseModel):
     dead_lettered: bool
     created_at: datetime
     updated_at: datetime
+
+
+class EventPayloadMetadata(BaseModel):
+    """Where an event payload lives and how to read it.
+
+    Inline events include the full parsed payload.  Object-backed and purged
+    events include only the bounded preview stored in Postgres.
+    """
+
+    event_id: UUID
+    storage_type: str
+    content_type: str = "application/json"
+    size_bytes: int | None = None
+    checksum: str | None = None
+    object_key: str | None = None
+    preview: str
+    preview_truncated: bool
+    downloadable: bool
+    payload: Any | None = None
+
+
+class EventPayloadDownload(BaseModel):
+    """Short-lived download link for a stored payload object."""
+
+    url: str
+    mode: Literal["stream", "presigned"]
+    expires_at: datetime
+    expires_in_seconds: int
 
 
 class EventReplayRequest(BaseModel):

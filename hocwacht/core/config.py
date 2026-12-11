@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import binascii
 from functools import lru_cache
+from typing import Literal
 
 from pydantic import Field, SecretStr, ValidationError, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -58,6 +59,27 @@ class Settings(BaseSettings):
     s3_secret_key: SecretStr = Field(..., min_length=1)
     s3_bucket_payloads: str = Field(..., min_length=1)
     s3_region: str = "us-east-1"
+    # Optional externally reachable endpoint used only when generating an S3
+    # presigned URL.  The internal endpoint is still used for reads/writes.
+    s3_public_endpoint_url: str | None = None
+
+    # Event payload object storage ---------------------------------------
+    # Large payloads are written to the object store; small ones stay inline.
+    payload_storage_backend: Literal["s3", "local"] = "s3"
+    payload_local_path: str = "/tmp/hocwacht-payloads"
+    payload_storage_timeout_seconds: float = Field(default=10.0, gt=0)
+    payload_object_threshold_bytes: int = Field(default=65_536, ge=0)
+    # Downloads are either streamed through the API with a short-lived signed
+    # token (default) or redirected to an S3 presigned URL.  SeaweedFS does not
+    # enforce presigned URL expiry, so streaming is the safe default.
+    payload_download_mode: Literal["stream", "presigned"] = "stream"
+    payload_download_ttl_seconds: int = Field(default=60, ge=1, le=3_600)
+    # Retention defaults; an organization can override with
+    # ``organizations.payload_retention_days`` (0 disables purging).
+    payload_retention_days: int = Field(default=30, ge=0)
+    payload_orphan_grace_seconds: int = Field(default=3_600, ge=0)
+    payload_retention_batch_size: int = Field(default=200, ge=1, le=1_000)
+    payload_retention_interval_seconds: float = Field(default=86_400.0, gt=0)
 
     # Encryption ----------------------------------------------------------
     # Base64-encoded 32-byte key used for AES-GCM at rest.
