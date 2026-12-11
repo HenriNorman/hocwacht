@@ -98,6 +98,17 @@ class Settings(BaseSettings):
     # returns the full stored JSON.
     event_payload_preview_bytes: int = Field(default=512, ge=1, le=65_536)
 
+    # Real-time event stream ---------------------------------------------
+    # SSE clients receive a comment heartbeat when no event arrives within the
+    # interval.  Each client gets a bounded queue; slow clients are dropped
+    # with an explicit notice instead of growing memory without bound.
+    stream_heartbeat_seconds: float = Field(default=15.0, gt=0)
+    stream_queue_size: int = Field(default=100, ge=1, le=10_000)
+    stream_token_ttl_seconds: int = Field(default=60, ge=1, le=3_600)
+
+    # Prometheus metrics -------------------------------------------------
+    metrics_enabled: bool = True
+
     # Routing and outbox --------------------------------------------------
     routing_rules_cache_ttl_seconds: int = Field(default=30, ge=1, le=3_600)
     outbox_batch_size: int = Field(default=100, ge=1, le=1_000)

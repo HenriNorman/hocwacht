@@ -30,6 +30,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from hocwacht import __version__
 from hocwacht.core.config import Settings
 from hocwacht.core.encryption import EncryptionError, EncryptionService
+from hocwacht.core.metrics import (
+    observe_delivery_duration,
+    record_dead_letter,
+    record_delivery,
+)
 from hocwacht.models.dead_letter_entry import (
     DEAD_LETTER_REASON_MAX_ATTEMPTS,
     DEAD_LETTER_REASON_POISON,
@@ -70,6 +75,11 @@ from hocwacht.services.storage.backend import (
     StorageObjectNotFound,
     sha256_hex,
 )
+from hocwacht.services.stream import (
+    StreamEventType,
+    StreamPublisher,
+    publish_stream_event,
+)
 from hocwacht.utils.time import ensure_utc, utcnow
 
 _TERMINAL_STATUSES = frozenset(
@@ -100,6 +110,7 @@ async def execute_delivery(
     client: httpx.AsyncClient | None = None,
     storage: StorageBackend | None = None,
     now: datetime | None = None,
+    publisher: StreamPublisher | None = None,
 ) -> DeliveryExecutionResult:
     """Claim and execute a delivery, recording exactly one attempt."""
     current = now or utcnow()
@@ -115,6 +126,7 @@ async def execute_delivery(
             delivery=delivery,
             destination=destination,
             error="Delivery references a missing event or destination",
+            publisher=publisher,
         )
 
     # Test deliveries validate their references but never contact the live
@@ -122,7 +134,11 @@ async def execute_delivery(
     # can see that the test ran without risking production side effects.
     if delivery.delivery_mode == DELIVERY_MODE_TEST:
         return await _execute_test_delivery(
-            session, delivery=delivery, destination=destination, now=current
+            session,
+            delivery=delivery,
+            destination=destination,
+            now=current,
+            publisher=publisher,
         )
 
     attempt_number = await _next_attempt_number(session, delivery.id)
@@ -144,6 +160,7 @@ async def execute_delivery(
                 delivery=delivery,
                 destination=destination,
                 error=str(exc),
+                publisher=publisher,
             )
 
         try:
@@ -157,6 +174,9 @@ async def execute_delivery(
         except Exception as exc:  # noqa: BLE001 - classification decides
             finished_at = utcnow()
             kind = classify_exception(exc)
+            observe_delivery_duration(
+                outcome=kind.value, seconds=time.perf_counter() - started_clock
+            )
             error = _truncate(f"{type(exc).__name__}: {exc}", _MAX_ERROR_LENGTH)
             _add_attempt(
                 session,
@@ -180,6 +200,7 @@ async def execute_delivery(
                 error=error,
                 settings=settings,
                 now=current,
+                publisher=publisher,
             )
             return DeliveryExecutionResult(
                 status=delivery.status,
@@ -189,6 +210,9 @@ async def execute_delivery(
 
         finished_at = utcnow()
         kind = classify_status_code(response.status_code)
+        observe_delivery_duration(
+            outcome=kind.value, seconds=time.perf_counter() - started_clock
+        )
         error = None if kind is FailureKind.SUCCESS else f"HTTP {response.status_code}"
         _add_attempt(
             session,
@@ -214,6 +238,7 @@ async def execute_delivery(
             error=error,
             settings=settings,
             now=current,
+            publisher=publisher,
         )
         return DeliveryExecutionResult(
             status=delivery.status,
@@ -231,6 +256,7 @@ async def _execute_test_delivery(
     delivery: Delivery,
     destination: Destination,
     now: datetime,
+    publisher: StreamPublisher | None = None,
 ) -> DeliveryExecutionResult:
     """Acknowledge a test delivery without making an outbound request."""
     attempt_number = await _next_attempt_number(session, delivery.id)
@@ -276,6 +302,10 @@ async def _execute_test_delivery(
         },
     )
     await session.commit()
+    record_delivery(outcome="delivered", mode=DELIVERY_MODE_TEST)
+    await _publish_delivery_event(
+        publisher, delivery, StreamEventType.DELIVERY_SUCCEEDED
+    )
     return DeliveryExecutionResult(
         status=delivery.status,
         attempt_number=attempt_number,
@@ -444,6 +474,7 @@ async def _apply_outcome(
     error: str | None,
     settings: Settings,
     now: datetime,
+    publisher: StreamPublisher | None = None,
 ) -> None:
     delivery.attempts = cycle_attempt
     delivery.locked_at = None
@@ -465,6 +496,10 @@ async def _apply_outcome(
             },
         )
         await session.commit()
+        record_delivery(outcome="delivered", mode=delivery.delivery_mode)
+        await _publish_delivery_event(
+            publisher, delivery, StreamEventType.DELIVERY_SUCCEEDED
+        )
         return
 
     delivery.last_error = error
@@ -485,6 +520,10 @@ async def _apply_outcome(
             },
         )
         await session.commit()
+        record_delivery(outcome="failed", mode=delivery.delivery_mode)
+        await _publish_delivery_event(
+            publisher, delivery, StreamEventType.DELIVERY_FAILED
+        )
         return
 
     if kind is FailureKind.POISON:
@@ -493,6 +532,7 @@ async def _apply_outcome(
             delivery=delivery,
             reason=DEAD_LETTER_REASON_POISON,
             error=error,
+            publisher=publisher,
         )
         return
 
@@ -503,6 +543,7 @@ async def _apply_outcome(
             delivery=delivery,
             reason=DEAD_LETTER_REASON_MAX_ATTEMPTS,
             error=error,
+            publisher=publisher,
         )
         return
 
@@ -520,6 +561,7 @@ async def _apply_outcome(
             delivery=delivery,
             reason=DEAD_LETTER_REASON_RETRY_DISABLED,
             error=error,
+            publisher=publisher,
         )
         return
 
@@ -547,6 +589,7 @@ async def _dead_letter(
     delivery: Delivery,
     reason: str,
     error: str | None,
+    publisher: StreamPublisher | None = None,
 ) -> None:
     delivery.status = DELIVERY_STATUS_DEAD_LETTERED
     delivery.next_attempt_at = None
@@ -582,6 +625,14 @@ async def _dead_letter(
         },
     )
     await session.commit()
+    record_dead_letter(reason=reason)
+    record_delivery(outcome="dead_lettered", mode=delivery.delivery_mode)
+    await _publish_delivery_event(
+        publisher,
+        delivery,
+        StreamEventType.DELIVERY_DEAD_LETTERED,
+        extra={"reason": reason},
+    )
 
 
 async def _record_poison(
@@ -590,6 +641,7 @@ async def _record_poison(
     delivery: Delivery,
     destination: Destination | None,
     error: str,
+    publisher: StreamPublisher | None = None,
 ) -> DeliveryExecutionResult:
     attempt_number = await _next_attempt_number(session, delivery.id)
     cycle_attempt = delivery.attempts + 1
@@ -615,11 +667,40 @@ async def _record_poison(
         delivery=delivery,
         reason=DEAD_LETTER_REASON_POISON,
         error=_truncate(error, _MAX_ERROR_LENGTH),
+        publisher=publisher,
     )
     return DeliveryExecutionResult(
         status=delivery.status,
         attempt_number=attempt_number,
         outcome=FailureKind.POISON.value,
+    )
+
+
+async def _publish_delivery_event(
+    publisher: StreamPublisher | None,
+    delivery: Delivery,
+    event_type: StreamEventType,
+    *,
+    extra: dict[str, object] | None = None,
+) -> None:
+    """Publish a delivery state transition after the database commit."""
+    if publisher is None:
+        return
+    data: dict[str, object] = {
+        "delivery_id": str(delivery.id),
+        "event_id": str(delivery.event_id),
+        "destination_id": str(delivery.destination_id),
+        "delivery_mode": delivery.delivery_mode,
+        "status": delivery.status,
+        "attempts": delivery.attempts,
+    }
+    if extra:
+        data.update(extra)
+    await publish_stream_event(
+        publisher,
+        org_id=delivery.org_id,
+        event_type=event_type,
+        data=data,
     )
 
 

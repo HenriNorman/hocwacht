@@ -19,6 +19,11 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from hocwacht.repositories import outbox_repo
+from hocwacht.services.stream import (
+    StreamEventType,
+    StreamPublisher,
+    publish_stream_event,
+)
 from hocwacht.utils.time import utcnow
 
 Enqueue = Callable[[UUID], Any]
@@ -32,17 +37,20 @@ async def dispatch_pending(
     limit: int = 100,
     enqueue: Enqueue | None = None,
     now: datetime | None = None,
+    publisher: StreamPublisher | None = None,
 ) -> int:
     """Enqueue pending outbox rows and mark them dispatched.
 
     Returns the number of rows successfully enqueued.  A failed enqueue is
-    retried later with bounded exponential backoff.
+    retried later with bounded exponential backoff.  ``delivery.queued`` stream
+    events are published only after the row commit.
     """
     current = now or utcnow()
     rows = await outbox_repo.claim_pending(session, limit=limit, now=current)
     enqueue = enqueue or _default_enqueue
 
     dispatched = 0
+    queued_rows = []
     for row in rows:
         try:
             enqueue(row.aggregate_id)
@@ -58,8 +66,20 @@ async def dispatch_pending(
         row.dispatched_at = current
         row.attempts += 1
         dispatched += 1
+        queued_rows.append(row)
 
     await session.commit()
+
+    for row in queued_rows:
+        await publish_stream_event(
+            publisher,
+            org_id=row.org_id,
+            event_type=StreamEventType.DELIVERY_QUEUED,
+            data={
+                "delivery_id": str(row.aggregate_id),
+                "outbox_event_type": row.event_type,
+            },
+        )
     return dispatched
 
 

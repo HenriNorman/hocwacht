@@ -6,6 +6,7 @@ from fastapi import APIRouter
 
 from hocwacht.api.v1.endpoints import (
     api_keys,
+    audit_logs,
     dead_letter,
     deliveries,
     destinations,
@@ -13,6 +14,7 @@ from hocwacht.api.v1.endpoints import (
     principal,
     routing_rules,
     sources,
+    stream,
     webhooks,
 )
 
@@ -26,3 +28,5 @@ router.include_router(webhooks.router)
 router.include_router(events.router)
 router.include_router(deliveries.router)
 router.include_router(dead_letter.router)
+router.include_router(audit_logs.router)
+router.include_router(stream.router)

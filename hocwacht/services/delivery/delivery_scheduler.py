@@ -22,11 +22,17 @@ from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from hocwacht.core.config import Settings
+from hocwacht.core.metrics import set_retry_queue_depth
 from hocwacht.models.delivery import (
     DELIVERY_STATUS_DELIVERING,
     DELIVERY_STATUS_PENDING,
     DELIVERY_STATUS_QUEUED,
     Delivery,
+)
+from hocwacht.services.stream import (
+    StreamEventType,
+    StreamPublisher,
+    publish_stream_event,
 )
 from hocwacht.utils.time import utcnow
 
@@ -81,6 +87,7 @@ async def enqueue_due_deliveries(
     enqueue: Enqueue | None = None,
     now: datetime | None = None,
     limit: int | None = None,
+    publisher: StreamPublisher | None = None,
 ) -> int:
     """Enqueue due deliveries and return how many were handed to the broker."""
     current = now or utcnow()
@@ -90,12 +97,13 @@ async def enqueue_due_deliveries(
         now=current,
         lock_timeout_seconds=settings.delivery_lock_timeout_seconds,
     )
+    set_retry_queue_depth(len(rows))
     if not rows:
         await session.rollback()
         return 0
 
     enqueue = enqueue or _default_enqueue
-    enqueued = 0
+    enqueued_rows: list[Delivery] = []
     for row in rows:
         try:
             enqueue(row.id)
@@ -113,10 +121,25 @@ async def enqueue_due_deliveries(
         row.next_attempt_at = current + timedelta(
             seconds=settings.delivery_queue_lease_seconds
         )
-        enqueued += 1
+        enqueued_rows.append(row)
 
     await session.commit()
-    return enqueued
+
+    for row in enqueued_rows:
+        await publish_stream_event(
+            publisher,
+            org_id=row.org_id,
+            event_type=StreamEventType.DELIVERY_QUEUED,
+            data={
+                "delivery_id": str(row.id),
+                "event_id": str(row.event_id),
+                "destination_id": str(row.destination_id),
+                "delivery_mode": row.delivery_mode,
+                "status": row.status,
+                "attempts": row.attempts,
+            },
+        )
+    return len(enqueued_rows)
 
 
 def _default_enqueue(delivery_id: UUID) -> None:

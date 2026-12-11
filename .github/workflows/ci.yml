@@ -380,6 +380,57 @@ jobs:
           echo "object_key=$object_key"
           test -n "$object_key"
 
+      - name: Verify search, audit API, live stream, and metrics
+        run: |
+          set -euo pipefail
+          key=$(docker compose exec -T api python scripts/bootstrap_org.py \
+            --org-name "CI Feature 9" \
+            --org-slug ci-feature9 \
+            --email ci-feature9@smoke.test \
+            | awk '/^API key:/ { print $3 }')
+          test -n "$key"
+
+          other=$(docker compose exec -T api python scripts/bootstrap_org.py \
+            --org-name "CI Feature 9 Other" \
+            --org-slug ci-feature9-other \
+            --email ci-feature9-other@smoke.test \
+            | awk '/^API key:/ { print $3 }')
+          test -n "$other"
+
+          python3 scripts/smoke_feature9.py "$key" --other-org-key "$other"
+
+          q() {
+            docker compose exec -T postgres psql -U postgres -d hocwacht \
+              -tAc "$1" | tr -d '[:space:]'
+          }
+          org="(SELECT id FROM organizations WHERE slug = 'ci-feature9')"
+          other_org="(SELECT id FROM organizations WHERE slug = 'ci-feature9-other')"
+
+          generated=$(q "SELECT is_generated FROM information_schema.columns WHERE table_name = 'events' AND column_name = 'search_vector'")
+          echo "search_vector_generated=$generated"
+          test "$generated" = "ALWAYS"
+
+          gin=$(q "SELECT count(*) FROM pg_indexes WHERE tablename = 'events' AND indexname = 'ix_events_search_vector' AND indexdef LIKE '%USING gin%'")
+          echo "search_gin_index=$gin"
+          test "$gin" = "1"
+
+          matched=$(q "SELECT count(*) FROM events WHERE org_id = $org AND search_vector @@ websearch_to_tsquery('simple', 'issues.opened')")
+          echo "search_matched=$matched"
+          test "$matched" = "2"
+
+          own_audits=$(q "SELECT count(*) FROM audit_logs WHERE org_id = $org AND action = 'event.received'")
+          other_audits=$(q "SELECT count(*) FROM audit_logs WHERE org_id = $other_org AND action = 'event.received'")
+          echo "audits own=$own_audits other=$other_audits"
+          test "$own_audits" = "2"
+          test "$other_audits" = "0"
+
+          metrics=$(curl -sS http://127.0.0.1:8000/metrics)
+          echo "$metrics" | grep -q '^hocwacht_webhooks_received_total'
+          echo "$metrics" | grep -q '^hocwacht_deliveries_total'
+          echo "$metrics" | grep -q '^hocwacht_delivery_duration_seconds'
+          echo "$metrics" | grep -q '^hocwacht_retry_queue_depth'
+          echo "$metrics" | grep -q '^hocwacht_dead_letter_total'
+
       - name: Readiness reflects a dependency outage while liveness stays green
         run: |
           set -euo pipefail

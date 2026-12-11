@@ -139,6 +139,19 @@ class DownloadTokenError(HocwachtError):
         super().__init__(message, code=code, status_code=403, **kwargs)
 
 
+class StreamTokenError(HocwachtError):
+    """A live-stream token is missing, invalid, or expired."""
+
+    def __init__(
+        self,
+        message: str = "Stream token is invalid or expired",
+        *,
+        code: str = "invalid_stream_token",
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(message, code=code, status_code=403, **kwargs)
+
+
 def _error_payload(request: Request, detail: Any, code: str) -> dict[str, Any]:
     return {
         "detail": detail,

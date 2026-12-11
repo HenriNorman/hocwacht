@@ -8,7 +8,9 @@ from typing import Any
 
 import structlog
 from botocore.client import BaseClient
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import Response
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -131,6 +133,13 @@ def create_app(
 
     app.add_middleware(RequestContextMiddleware)
     register_exception_handlers(app)
+
+    @app.get("/metrics", include_in_schema=False)
+    async def prometheus_metrics() -> Response:
+        """Expose Prometheus metrics outside the versioned API."""
+        if not resolved_settings.metrics_enabled:
+            raise HTTPException(status_code=404, detail="Not Found")
+        return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
     app.include_router(health.router)
     app.include_router(api_v1_router, prefix=resolved_settings.api_v1_prefix)

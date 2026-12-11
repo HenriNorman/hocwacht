@@ -28,6 +28,7 @@ from hocwacht.core.exceptions import (
     PayloadTooLargeError,
     UnsupportedMediaTypeError,
 )
+from hocwacht.core.metrics import record_webhook_received
 from hocwacht.core.request_context import get_request_id
 from hocwacht.core.signatures import verify_signature
 from hocwacht.models.event import Event
@@ -40,6 +41,11 @@ from hocwacht.services.ingestion.payload_storage import persist_event_payload
 from hocwacht.services.routing import event_router, rule_cache
 from hocwacht.services.sources import source_service
 from hocwacht.services.storage.backend import StorageBackend, StorageError
+from hocwacht.services.stream import (
+    RedisStreamPublisher,
+    StreamEventType,
+    publish_stream_event,
+)
 
 router = APIRouter(prefix="/webhooks", tags=["webhooks"])
 
@@ -130,6 +136,9 @@ async def receive_webhook(
             session, org_id, event_source_id, idempotency_key
         )
         if existing is not None:
+            record_webhook_received(
+                provider=normalized.provider.value, status="duplicate"
+            )
             response.status_code = status.HTTP_200_OK
             return WebhookAccepted(event_id=existing.id, status="duplicate")
 
@@ -206,6 +215,7 @@ async def receive_webhook(
         )
         if existing is None:
             raise
+        record_webhook_received(provider=normalized.provider.value, status="duplicate")
         response.status_code = status.HTTP_200_OK
         return WebhookAccepted(event_id=existing.id, status="duplicate")
     except Exception:
@@ -215,6 +225,21 @@ async def receive_webhook(
         )
         raise
 
+    record_webhook_received(provider=event.provider, status="accepted")
+    await publish_stream_event(
+        RedisStreamPublisher(redis),
+        org_id=org_id,
+        event_type=StreamEventType.EVENT_RECEIVED,
+        data={
+            "event_id": str(event.id),
+            "event_type": event.event_type,
+            "source_id": str(event_source_id),
+            "provider": event.provider,
+            "received_at": (
+                event.created_at.isoformat() if event.created_at is not None else None
+            ),
+        },
+    )
     return WebhookAccepted(event_id=event.id, status="accepted")
 
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from hocwacht.models.delivery import Delivery
@@ -52,14 +52,26 @@ async def list_for_org(
     received_after: datetime | None = None,
     received_before: datetime | None = None,
     delivery_status: str | None = None,
+    search: str | None = None,
 ) -> list[Event]:
     """List events with keyset pagination and optional filters.
 
     Rows are ordered by ``(created_at DESC, id DESC)``.  The cursor is the last
     row of the previous page, so inserts during pagination cannot shift or skip
     an already-returned row.  ``created_at`` is the public ``received_at``.
+
+    ``search`` runs a Postgres full-text query against the generated
+    ``search_vector``.  It composes with every other filter and with the cursor;
+    Postgres remains the source of truth for search results.
     """
     stmt = select(Event).where(Event.org_id == org_id)
+
+    if search is not None and search.strip():
+        stmt = stmt.where(
+            Event.search_vector.op("@@")(
+                func.websearch_to_tsquery("simple", search.strip())
+            )
+        )
 
     if source_id is not None:
         stmt = stmt.where(Event.source_id == source_id)

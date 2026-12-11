@@ -201,13 +201,17 @@ async def list_events(
     received_after: Annotated[datetime | None, Query()] = None,
     received_before: Annotated[datetime | None, Query()] = None,
     delivery_status: Annotated[str | None, Query()] = None,
+    q: Annotated[str | None, Query(max_length=500)] = None,
     cursor: Annotated[str | None, Query()] = None,
     limit: Annotated[int, Query(ge=1)] = 50,
 ) -> EventList:
     """Return events ordered by ``received_at DESC, id DESC``.
 
     ``received_at`` is the stored ``events.created_at`` value.  The response
-    includes an opaque ``next_cursor`` when another page exists.
+    includes an opaque ``next_cursor`` when another page exists.  ``q`` runs a
+    Postgres full-text search over the event type, external event ID, and a
+    bounded allowlist of descriptive payload fields; it composes with every
+    other filter.
     """
     require_permission(principal, Permission.READ)
 
@@ -243,6 +247,7 @@ async def list_events(
         received_after=after,
         received_before=before,
         delivery_status=delivery_status,
+        search=q,
     )
     has_more = len(events) > page_size
     page = events[:page_size]

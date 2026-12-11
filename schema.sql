@@ -187,7 +187,8 @@ CREATE TABLE public.events (
     payload_storage_type character varying(16) DEFAULT 'inline'::character varying NOT NULL,
     payload_object_key character varying(1024),
     payload_checksum character varying(64),
-    payload_size_bytes bigint
+    payload_size_bytes bigint,
+    search_vector tsvector GENERATED ALWAYS AS (to_tsvector('simple'::regconfig, (((((((((((((((((((((((((((((((((((COALESCE(event_type, ''::character varying))::text || ' '::text) || (COALESCE(external_event_id, ''::character varying))::text) || ' '::text) || "left"(COALESCE((payload ->> 'title'::text), ''::text), 2000)) || ' '::text) || "left"(COALESCE((payload ->> 'description'::text), ''::text), 2000)) || ' '::text) || "left"(COALESCE((payload ->> 'message'::text), ''::text), 2000)) || ' '::text) || "left"(COALESCE((payload ->> 'summary'::text), ''::text), 2000)) || ' '::text) || "left"(COALESCE((payload ->> 'name'::text), ''::text), 500)) || ' '::text) || "left"(COALESCE((payload ->> 'action'::text), ''::text), 200)) || ' '::text) || "left"(COALESCE((payload ->> 'status'::text), ''::text), 200)) || ' '::text) || "left"(COALESCE((payload ->> 'type'::text), ''::text), 200)) || ' '::text) || "left"(COALESCE(((payload -> 'data'::text) ->> 'title'::text), ''::text), 1000)) || ' '::text) || "left"(COALESCE(((payload -> 'data'::text) ->> 'message'::text), ''::text), 2000)) || ' '::text) || "left"(COALESCE(((payload -> 'data'::text) ->> 'name'::text), ''::text), 500)) || ' '::text) || "left"(COALESCE(((payload -> 'data'::text) ->> 'status'::text), ''::text), 200)) || ' '::text) || "left"(COALESCE(((payload -> 'issue'::text) ->> 'title'::text), ''::text), 1000)) || ' '::text) || "left"(COALESCE(((payload -> 'issue'::text) ->> 'body'::text), ''::text), 2000)) || ' '::text) || "left"(COALESCE(((payload -> 'pull_request'::text) ->> 'title'::text), ''::text), 1000)) || ' '::text) || "left"(COALESCE(((payload -> 'repository'::text) ->> 'full_name'::text), ''::text), 500)))) STORED
 );
 
 
@@ -625,6 +626,13 @@ CREATE INDEX ix_events_org_id_created_at ON public.events USING btree (org_id, c
 --
 
 CREATE INDEX ix_events_org_id_payload_storage_type_created_at ON public.events USING btree (org_id, payload_storage_type, created_at);
+
+
+--
+-- Name: ix_events_search_vector; Type: INDEX; Schema: public; Owner: postgres
+--
+
+CREATE INDEX ix_events_search_vector ON public.events USING gin (search_vector);
 
 
 --

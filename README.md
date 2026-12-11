@@ -517,6 +517,67 @@ Payload storage permissions:
 | Read payload metadata | `read` |
 | Create a download link or stream the payload | `read` |
 
+### Feature 9 — Search, audit API, live stream, and metrics
+
+Operators can now find events by text, page through the tenant's audit history,
+watch delivery transitions live, and scrape Prometheus metrics. Postgres remains
+the source of truth throughout.
+
+- **Search index** (`alembic/versions/000008_search.py`): adds
+  `events.search_vector`, a generated stored `tsvector`, plus the GIN index
+  `ix_events_search_vector`. The indexed text is a bounded allowlist:
+  `event_type`, `external_event_id`, and descriptive payload fields such as
+  `title`, `description`, `message`, `summary`, `name`, `action`, `status`,
+  `type`, plus `data.*`, `issue.*`, `pull_request.*`, and
+  `repository.full_name`. Each value is length-capped. Raw headers, raw bodies,
+  and credential-like fields are never indexed. The expression lives in
+  `hocwacht/services/search/vector.py`; the migration freezes its own copy so
+  historical migrations stay stable.
+- **Search** (`GET /v1/events?q=...`): runs
+  `search_vector @@ websearch_to_tsquery('simple', q)` and composes with every
+  existing event filter and the keyset cursor. Postgres is the initial backend;
+  an Elasticsearch adapter can be added later without changing the API as long
+  as Postgres stays authoritative.
+- **Audit history** (`GET /v1/audit-logs`): tenant-isolated, ordered by
+  `created_at DESC, id DESC`, with an opaque keyset `next_cursor`. Filters:
+  `action`, `resource_type`, `resource_id`, `actor_type`, `created_after`, and
+  `created_before`. A cross-tenant resource ID simply returns no rows.
+- **Live stream** (`GET /v1/stream/events`): Server-Sent Events on the
+  per-organization Redis Pub/Sub channel `hocwacht:stream:{org_id}`. The channel
+  is derived from the authenticated organization, never from request input, so
+  cross-org subscription is impossible. `event.received`, `delivery.queued`,
+  `delivery.succeeded`, `delivery.failed`, and `delivery.dead_lettered` are
+  published after the relevant transaction commits. Publish failures are logged
+  and swallowed so a Redis hiccup never fails ingestion or delivery.
+- **Stream auth**: `EventSource` cannot send an `Authorization` header, so
+  `POST /v1/stream/token` mints an HMAC token scoped to one organization and
+  expiring after `HOCWACHT_STREAM_TOKEN_TTL_SECONDS` (default `60`). The SSE
+  endpoint accepts either that token in `?token=` or a normal bearer API key. It
+  is never open.
+- **Backpressure**: each connection has one reader task and one bounded
+  `asyncio.Queue` (`HOCWACHT_STREAM_QUEUE_SIZE`, default `100`). A slow client
+  loses messages rather than growing memory, and receives an explicit
+  `stream.dropped` notice. A comment heartbeat is sent every
+  `HOCWACHT_STREAM_HEARTBEAT_SECONDS` (default `15`) to keep proxies open. The
+  endpoint resolves auth before starting the response and closes its DB session,
+  so no database connection is held for the stream's lifetime.
+- **Metrics** (`GET /metrics`): Prometheus text exposition, unauthenticated and
+  outside `/v1`. Exposes `hocwacht_webhooks_received_total`,
+  `hocwacht_deliveries_total`, `hocwacht_delivery_duration_seconds`,
+  `hocwacht_retry_queue_depth`, and `hocwacht_dead_letter_total`. Labels are
+  deliberately low-cardinality (provider/status, outcome/mode, reason); event
+  IDs, delivery IDs, and raw destination URLs are never used as labels.
+  `HOCWACHT_METRICS_ENABLED=false` makes the endpoint return `404`.
+
+Feature 9 permissions:
+
+| Operation | Permission |
+| --- | --- |
+| Search events | `read` |
+| List audit history | `read` |
+| Mint a stream token or subscribe to the live stream | `read` |
+| Scrape `/metrics` | none (not authenticated) |
+
 ### Continuous integration
 
 `.github/workflows/ci.yml` runs on every push and pull request:
@@ -525,7 +586,7 @@ Payload storage permissions:
 | --- | --- |
 | `lint` | Ruff check + format check over `hocwacht`, `tests`, `alembic`, and `scripts` (pinned version for local/CI parity). |
 | `test` | Pytest on Python 3.14 against a PostgreSQL 16 service; the test database is created and migrated automatically. |
-| `docker-smoke` | Builds the Compose stack with the `smoke` profile, waits for `/health`, asserts `/health/ready` is `200`, verifies `X-Request-ID` echo, bootstraps a tenant and resolves it via `/v1/principal`, runs `scripts/smoke_feature3.py` (source secret-once, ETag `428`/`412`, destination SSRF rejection, header redaction, soft delete, audit rows), runs `scripts/smoke_feature4.py` (signed webhook `202`, duplicate `200`, invalid signature `401`, malformed JSON `400`, non-JSON `415`, oversize `413`, event/audit rows), runs `scripts/smoke_feature5.py` (two-rule fan-out, duplicate suppression, rule ETag `428`/`412`/`200`), waits for the worker to deliver both routed events to the mock destination, runs `scripts/smoke_feature6.py` (500→500→200 success, permanent 400 failure, exhausted retries → dead-letter, ordered attempts, dead-letter retry and dismiss), runs `scripts/smoke_feature7.py` (keyset pagination, filters, event detail, replay lineage and idempotency, test-mode isolation and audit rows), runs `scripts/smoke_feature8.py` (5 MiB webhook stored in SeaweedFS, object metadata, streamed download, checksum-verified replay, cross-org denial), asserts the stored event metadata in Postgres, and asserts readiness flips to `503` (liveness stays `200`) while Redis is stopped. |
+| `docker-smoke` | Builds the Compose stack with the `smoke` profile, waits for `/health`, asserts `/health/ready` is `200`, verifies `X-Request-ID` echo, bootstraps a tenant and resolves it via `/v1/principal`, runs `scripts/smoke_feature3.py` (source secret-once, ETag `428`/`412`, destination SSRF rejection, header redaction, soft delete, audit rows), runs `scripts/smoke_feature4.py` (signed webhook `202`, duplicate `200`, invalid signature `401`, malformed JSON `400`, non-JSON `415`, oversize `413`, event/audit rows), runs `scripts/smoke_feature5.py` (two-rule fan-out, duplicate suppression, rule ETag `428`/`412`/`200`), waits for the worker to deliver both routed events to the mock destination, runs `scripts/smoke_feature6.py` (500→500→200 success, permanent 400 failure, exhausted retries → dead-letter, ordered attempts, dead-letter retry and dismiss), runs `scripts/smoke_feature7.py` (keyset pagination, filters, event detail, replay lineage and idempotency, test-mode isolation and audit rows), runs `scripts/smoke_feature8.py` (5 MiB webhook stored in SeaweedFS, object metadata, streamed download, checksum-verified replay, cross-org denial), runs `scripts/smoke_feature9.py` (full-text search for `issues.opened`, tenant-isolated audit listing, stream-token mint, live `event.received` → `delivery.queued` → `delivery.succeeded`, metrics presence, and cross-org stream denial), asserts the stored event metadata in Postgres (including the generated `search_vector` and GIN index), and asserts readiness flips to `503` (liveness stays `200`) while Redis is stopped. |
 
 ---
 
@@ -675,6 +736,11 @@ Payload storage adds `HOCWACHT_S3_PUBLIC_ENDPOINT_URL` (optional),
 `HOCWACHT_PAYLOAD_RETENTION_BATCH_SIZE` (default `200`), and
 `HOCWACHT_PAYLOAD_RETENTION_INTERVAL_SECONDS` (default `86400`).
 
+Feature 9 adds `HOCWACHT_STREAM_HEARTBEAT_SECONDS` (default `15`),
+`HOCWACHT_STREAM_QUEUE_SIZE` (default `100`),
+`HOCWACHT_STREAM_TOKEN_TTL_SECONDS` (default `60`), and
+`HOCWACHT_METRICS_ENABLED` (default `true`).
+
 Missing required values produce an immediate error such as:
 
 ```text
@@ -695,6 +761,7 @@ Official Postgres image variables (`HOCWACHT_POSTGRES_DB`,
 | --- | --- | --- |
 | `GET` | `/health` | Liveness. Always `200` while the process can serve requests. |
 | `GET` | `/health/ready` | Readiness. `200` only when PostgreSQL, Redis, and S3 respond; otherwise `503`. |
+| `GET` | `/metrics` | Prometheus metrics. Unauthenticated and outside `/v1`; `404` when disabled. |
 | `GET` | `/v1/principal` | Describe the authenticated organization, user, role, and key scopes. |
 | `POST` | `/v1/api-keys` | Create a key. Returns the raw key once in `key`; requires `keys:manage`. |
 | `GET` | `/v1/api-keys` | List the caller's organization's keys without hashes or raw values. |
@@ -730,6 +797,9 @@ Official Postgres image variables (`HOCWACHT_POSTGRES_DB`,
 | `GET` | `/v1/dead-letter/{entry_id}` | Get a dead-letter entry. |
 | `POST` | `/v1/dead-letter/{entry_id}/retry` | Reset and requeue a dead-lettered delivery; requires `replay:execute`. |
 | `DELETE` | `/v1/dead-letter/{entry_id}` | Dismiss a dead-letter entry without retrying; returns `204` and requires `config:delete`. |
+| `GET` | `/v1/audit-logs` | List the caller's organization's audit history with filters and keyset pagination. |
+| `POST` | `/v1/stream/token` | Mint a short-lived, org-scoped token for query-string SSE authentication. |
+| `GET` | `/v1/stream/events` | Stream live event and delivery transitions as Server-Sent Events. Accepts a bearer key or `?token=`. |
 
 Authenticate admin calls with a bearer token:
 
@@ -841,6 +911,8 @@ docker compose exec api python scripts/bootstrap_org.py \
   --org-name "Smoke" --org-slug smoke --email smoke@example.test
 python3 scripts/smoke_feature6.py "$HOCWACHT_API_KEY"
 python3 scripts/smoke_feature7.py "$HOCWACHT_API_KEY"
+python3 scripts/smoke_feature8.py "$HOCWACHT_API_KEY"
+python3 scripts/smoke_feature9.py "$HOCWACHT_API_KEY"
 ```
 
 `mock-destination` serves `/success`, `/retry-then-success`, `/permanent`,
@@ -917,6 +989,27 @@ Current coverage:
   replay lineage, original-event immutability, replay idempotency and key
   conflicts, disabled destinations, test-mode network isolation, and role
   permissions.
+- `tests/unit/test_payload_storage.py` and
+  `tests/integration/test_payload_storage.py` — payload storage type selection,
+  download-token signing/expiry, object metadata, streamed download, and
+  retention.
+- `tests/unit/test_stream.py` — org-scoped channel names, stream-token
+  round-trip/expiry/tamper rejection, SSE framing, heartbeat, bounded-queue
+  drops, and immediate teardown for disconnected clients.
+- `tests/integration/test_event_search.py` — search by event type, external ID,
+  and allowlisted payload text, tenant isolation, secret fields not indexed,
+  composition with filters, and keyset pagination.
+- `tests/integration/test_audit_api.py` — tenant isolation, every filter,
+  keyset pagination, invalid cursor, inverted time range, and authentication.
+- `tests/integration/test_stream_api.py` — token minting and verification,
+  bearer-key SSE, heartbeat, and proof that a token for one org never receives
+  another org's messages.
+- `tests/integration/test_stream_publishing.py` — `event.received`,
+  `delivery.queued`, `delivery.succeeded`, `delivery.failed`, and
+  `delivery.dead_lettered` published on the org channel after commit.
+- `tests/integration/test_metrics.py` — metric families are exposed, ingestion
+  and delivery outcomes move the counters, dead letters and retry depth are
+  recorded, event IDs never become labels, and metrics can be disabled.
 
 ---
 
@@ -930,14 +1023,14 @@ hocwacht/
   models/         # organizations, users, API keys, audit logs, sources, destinations, events, routing rules, deliveries, delivery attempts, dead-letter entries, replay requests, outbox
   repositories/   # tenant-scoped database queries
   schemas/        # request/response models
-  services/       # audit, tenancy, sources, destinations, ingestion, routing, delivery, replay
+  services/       # audit, tenancy, sources, destinations, ingestion, routing, delivery, replay, search, stream
   utils/          # shared time, cursor, and helper modules
   workers/        # Celery application and tasks (outbox dispatcher, retry scanner, delivery executor)
   main.py         # create_app(), lifespan, entrypoint
-alembic/          # migrations (000001_tenancy, 000002_sources_destinations, 000003_events, 000004_routing_outbox, 000005_delivery_attempts_dead_letter, 000006_event_replay)
+alembic/          # migrations (000001_tenancy, 000002_sources_destinations, 000003_events, 000004_routing_outbox, 000005_delivery_attempts_dead_letter, 000006_event_replay, 000007_payload_storage, 000008_search)
 database/         # SQL schema and seeds
 docs/             # OpenAPI spec, Swagger UI page, ERD
-scripts/          # bootstrap_org.py, export_openapi.py, smoke_feature3.py, smoke_feature4.py, smoke_feature5.py, smoke_feature6.py, smoke_feature7.py, mock_destination.py
+scripts/          # bootstrap_org.py, export_openapi.py, smoke_feature3.py … smoke_feature9.py, mock_destination.py
 tests/            # unit and integration tests
 .github/workflows/ci.yml
 Dockerfile
@@ -978,6 +1071,13 @@ and the Alembic migrations in `alembic/versions/`. Current migrations:
   `deliveries.replay_of_delivery_id` for replay lineage and `replay_requests`
   for `(org_id, idempotency_key)` replay idempotency. The request row stores a
   SHA-256 parameter hash and the delivery it created.
+- `alembic/versions/000007_payload_storage.py` — payload object metadata
+  (`payload_storage_type`, `payload_object_key`, `payload_checksum`,
+  `payload_size_bytes`), `organizations.payload_retention_days`, and the
+  retention scan index.
+- `alembic/versions/000008_search.py` — `events.search_vector`, a generated
+  stored `tsvector` over `event_type`, `external_event_id`, and an allowlist of
+  descriptive payload fields, plus the GIN index `ix_events_search_vector`.
 
 Useful commands:
 

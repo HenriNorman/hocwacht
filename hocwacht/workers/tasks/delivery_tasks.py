@@ -8,10 +8,12 @@ workers are separate processes from the API.
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 from uuid import UUID
 
 import httpx
 import structlog
+from redis.asyncio import Redis
 
 from hocwacht.core.config import get_settings
 from hocwacht.core.encryption import encryption_service_for_key
@@ -22,6 +24,7 @@ from hocwacht.services.delivery.delivery_executor import (
 from hocwacht.services.delivery.delivery_scheduler import enqueue_due_deliveries
 from hocwacht.services.delivery.outbox_dispatcher import dispatch_pending
 from hocwacht.services.storage.factory import build_storage_backend
+from hocwacht.services.stream import RedisStreamPublisher
 from hocwacht.workers.celery_app import celery
 
 logger = structlog.get_logger(__name__)
@@ -53,26 +56,36 @@ def execute_delivery(delivery_id: str) -> dict[str, str]:
 async def _dispatch_outbox() -> dict[str, int]:
     settings = get_settings()
     engine = build_engine(settings)
+    redis_client = _stream_redis(settings)
     try:
         session_factory = build_session_factory(engine)
         async with session_factory() as session:
             dispatched = await dispatch_pending(
-                session, limit=settings.outbox_batch_size
+                session,
+                limit=settings.outbox_batch_size,
+                publisher=RedisStreamPublisher(redis_client),
             )
             return {"dispatched": dispatched}
     finally:
+        await redis_client.aclose()
         await engine.dispose()
 
 
 async def _scan_deliveries() -> dict[str, int]:
     settings = get_settings()
     engine = build_engine(settings)
+    redis_client = _stream_redis(settings)
     try:
         session_factory = build_session_factory(engine)
         async with session_factory() as session:
-            enqueued = await enqueue_due_deliveries(session, settings=settings)
+            enqueued = await enqueue_due_deliveries(
+                session,
+                settings=settings,
+                publisher=RedisStreamPublisher(redis_client),
+            )
             return {"enqueued": enqueued}
     finally:
+        await redis_client.aclose()
         await engine.dispose()
 
 
@@ -89,6 +102,7 @@ async def _execute_delivery(delivery_id: str) -> dict[str, str]:
     encryption = encryption_service_for_key(settings.encryption_key.get_secret_value())
     storage = build_storage_backend(settings)
     engine = build_engine(settings)
+    redis_client = _stream_redis(settings)
     try:
         session_factory = build_session_factory(engine)
         async with (
@@ -102,6 +116,7 @@ async def _execute_delivery(delivery_id: str) -> dict[str, str]:
                 encryption=encryption,
                 client=client,
                 storage=storage,
+                publisher=RedisStreamPublisher(redis_client),
             )
             return {
                 "status": result.status,
@@ -109,5 +124,17 @@ async def _execute_delivery(delivery_id: str) -> dict[str, str]:
                 "outcome": result.outcome or "",
             }
     finally:
+        await redis_client.aclose()
         await storage.close()
         await engine.dispose()
+
+
+def _stream_redis(settings: Any) -> Redis:
+    """Build a dedicated Redis client for stream publishing."""
+    return Redis.from_url(
+        settings.redis_url,
+        encoding="utf-8",
+        decode_responses=True,
+        socket_connect_timeout=settings.redis_connect_timeout_seconds,
+        socket_timeout=settings.redis_socket_timeout_seconds,
+    )
