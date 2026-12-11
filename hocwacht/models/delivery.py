@@ -46,6 +46,12 @@ class Delivery(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         ),
         Index("ix_deliveries_status_locked_at", "status", "locked_at"),
         Index("ix_deliveries_event_id", "event_id"),
+        Index(
+            "ix_deliveries_org_id_event_id_created_at",
+            "org_id",
+            "event_id",
+            "created_at",
+        ),
         Index("ix_deliveries_destination_id", "destination_id"),
         Index("ix_deliveries_replay_of_delivery_id", "replay_of_delivery_id"),
         Index(

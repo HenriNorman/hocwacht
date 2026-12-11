@@ -108,7 +108,7 @@ async def _resolve(
 
     addresses: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
     for info in infos:
-        raw_address = info[4][0].split("%", 1)[0]
+        raw_address = str(info[4][0]).split("%", 1)[0]
         try:
             addresses.append(ipaddress.ip_address(raw_address))
         except ValueError:

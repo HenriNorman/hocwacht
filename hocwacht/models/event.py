@@ -51,6 +51,18 @@ class Event(Base, UUIDPrimaryKeyMixin, TimestampMixin):
         Index("ix_events_org_id_created_at", "org_id", "created_at"),
         Index("ix_events_source_id_created_at", "source_id", "created_at"),
         Index(
+            "ix_events_org_id_payload_storage_type_created_at",
+            "org_id",
+            "payload_storage_type",
+            "created_at",
+        ),
+        Index(
+            "ix_events_org_id_event_type_created_at",
+            "org_id",
+            "event_type",
+            "created_at",
+        ),
+        Index(
             "ix_events_search_vector",
             "search_vector",
             postgresql_using="gin",

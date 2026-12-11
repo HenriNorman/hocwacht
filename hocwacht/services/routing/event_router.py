@@ -56,7 +56,9 @@ async def route_event(
         try:
             destination_id = _as_uuid(_get(rule, "destination_id"))
         except (TypeError, ValueError):
-            logger.warning("routing_rule_invalid_destination", rule=_rule_id(rule))
+            logger.warning(  # type: ignore[call-arg]
+                "routing_rule_invalid_destination", rule=_rule_id(rule)
+            )
             continue
 
         if destination_id in seen_destinations:

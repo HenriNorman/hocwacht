@@ -153,7 +153,8 @@ def _verify_stripe(
             continue
         parsed.setdefault(name.strip(), []).append(value.strip())
 
-    raw_timestamp = (parsed.get("t") or [None])[0]
+    timestamps = parsed.get("t") or []
+    raw_timestamp = timestamps[0] if timestamps else None
     candidates = parsed.get("v1") or []
     if not raw_timestamp or not candidates:
         raise _invalid()

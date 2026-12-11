@@ -1,0 +1,219 @@
+name: hocwacht-prod
+
+# Production-shaped stack.
+#
+#   cp .env.prod.example .env.prod   # then fill in real secrets
+#   docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --build
+#   docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --scale worker=4
+#
+# Differences from docker-compose.yml (development):
+#   * no source bind mounts; code is baked into the image
+#   * no uvicorn --reload
+#   * Postgres, Redis, and SeaweedFS publish no host ports
+#   * the image runs as the unprivileged ``hocwacht`` user
+#   * migrations run once in a dedicated service, not from every API replica
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${HOCWACHT_POSTGRES_DB:-hocwacht}
+      POSTGRES_USER: ${HOCWACHT_POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${HOCWACHT_POSTGRES_PASSWORD:?set HOCWACHT_POSTGRES_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${HOCWACHT_POSTGRES_USER:-postgres} -d ${HOCWACHT_POSTGRES_DB:-hocwacht}"
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    # No ports: Postgres is only reachable on the Compose network.
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: redis-server --appendonly yes --requirepass ${HOCWACHT_REDIS_PASSWORD:?set HOCWACHT_REDIS_PASSWORD}
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$HOCWACHT_REDIS_PASSWORD\" ping | grep -q PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    environment:
+      HOCWACHT_REDIS_PASSWORD: ${HOCWACHT_REDIS_PASSWORD:?set HOCWACHT_REDIS_PASSWORD}
+    # No ports: Redis is only reachable on the Compose network.
+
+  seaweedfs:
+    image: chrislusf/seaweedfs:latest
+    restart: unless-stopped
+    command: server -s3 -dir /data -ip.bind 0.0.0.0
+    volumes:
+      - seaweedfs_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9333/cluster/status"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    # No ports: payload bytes are streamed by the API, not exposed directly.
+
+  createbucket-seaweed:
+    image: chrislusf/seaweedfs:latest
+    restart: "no"
+    depends_on:
+      seaweedfs:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+      set -e;
+      BUCKET=${HOCWACHT_S3_BUCKET_PAYLOADS:-hocwacht-payloads};
+      echo \"Ensuring SeaweedFS bucket $$BUCKET...\";
+      echo 's3.bucket.list' | weed shell -master=seaweedfs:9333 | grep -q \"$$BUCKET\" ||
+        echo \"s3.bucket.create -name $$BUCKET\" | weed shell -master=seaweedfs:9333;
+      echo 'Bucket ready.';
+      exit 0;
+      "
+
+  migrate:
+    build: .
+    image: hocwacht:latest
+    restart: "no"
+    command: alembic upgrade head
+    env_file:
+      - .env.prod
+    environment:
+      HOCWACHT_DATABASE_URL: postgresql+psycopg://${HOCWACHT_POSTGRES_USER:-postgres}:${HOCWACHT_POSTGRES_PASSWORD:?set HOCWACHT_POSTGRES_PASSWORD}@postgres:5432/${HOCWACHT_POSTGRES_DB:-hocwacht}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    build: .
+    image: hocwacht:latest
+    restart: unless-stopped
+    command: >
+      uvicorn hocwacht.main:create_app
+      --factory
+      --host 0.0.0.0
+      --port 8000
+      --no-access-log
+      --proxy-headers
+      --forwarded-allow-ips=*
+      --timeout-graceful-shutdown 30
+    stop_grace_period: 35s
+    env_file:
+      - .env.prod
+    environment:
+      HOCWACHT_ENVIRONMENT: production
+      HOCWACHT_DEBUG: "false"
+      HOCWACHT_LOG_JSON: "true"
+      HOCWACHT_DATABASE_URL: postgresql+psycopg://${HOCWACHT_POSTGRES_USER:-postgres}:${HOCWACHT_POSTGRES_PASSWORD:?set HOCWACHT_POSTGRES_PASSWORD}@postgres:5432/${HOCWACHT_POSTGRES_DB:-hocwacht}
+      HOCWACHT_DATABASE_POOL_SIZE: ${HOCWACHT_API_DB_POOL_SIZE:-5}
+      HOCWACHT_DATABASE_MAX_OVERFLOW: ${HOCWACHT_API_DB_MAX_OVERFLOW:-5}
+      HOCWACHT_REDIS_URL: redis://:${HOCWACHT_REDIS_PASSWORD}@redis:6379/0
+      HOCWACHT_CELERY_BROKER_URL: redis://:${HOCWACHT_REDIS_PASSWORD}@redis:6379/1
+      HOCWACHT_CELERY_RESULT_BACKEND: redis://:${HOCWACHT_REDIS_PASSWORD}@redis:6379/2
+      HOCWACHT_S3_ENDPOINT_URL: http://seaweedfs:8333
+      HOCWACHT_S3_ACCESS_KEY: ${HOCWACHT_S3_ACCESS_KEY:?set HOCWACHT_S3_ACCESS_KEY}
+      HOCWACHT_S3_SECRET_KEY: ${HOCWACHT_S3_SECRET_KEY:?set HOCWACHT_S3_SECRET_KEY}
+      HOCWACHT_S3_BUCKET_PAYLOADS: ${HOCWACHT_S3_BUCKET_PAYLOADS:-hocwacht-payloads}
+    ports:
+      - "${HOCWACHT_API_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      seaweedfs:
+        condition: service_healthy
+      createbucket-seaweed:
+        condition: service_completed_successfully
+      migrate:
+        condition: service_completed_successfully
+
+  worker:
+    build: .
+    image: hocwacht:latest
+    restart: unless-stopped
+    # No container_name so ``--scale worker=4`` works.
+    command: celery -A hocwacht.workers.celery_app:celery worker --loglevel=info --concurrency=${HOCWACHT_WORKER_CONCURRENCY:-2}
+    stop_grace_period: 45s
+    env_file:
+      - .env.prod
+    environment:
+      HOCWACHT_ENVIRONMENT: production
+      HOCWACHT_DEBUG: "false"
+      HOCWACHT_LOG_JSON: "true"
+      HOCWACHT_DATABASE_URL: postgresql+psycopg://${HOCWACHT_POSTGRES_USER:-postgres}:${HOCWACHT_POSTGRES_PASSWORD:?set HOCWACHT_POSTGRES_PASSWORD}@postgres:5432/${HOCWACHT_POSTGRES_DB:-hocwacht}
+      # Each worker process keeps a small pool so four replicas cannot exhaust
+      # Postgres connections.
+      HOCWACHT_DATABASE_POOL_SIZE: ${HOCWACHT_WORKER_DB_POOL_SIZE:-2}
+      HOCWACHT_DATABASE_MAX_OVERFLOW: ${HOCWACHT_WORKER_DB_MAX_OVERFLOW:-2}
+      HOCWACHT_REDIS_URL: redis://:${HOCWACHT_REDIS_PASSWORD}@redis:6379/0
+      HOCWACHT_CELERY_BROKER_URL: redis://:${HOCWACHT_REDIS_PASSWORD}@redis:6379/1
+      HOCWACHT_CELERY_RESULT_BACKEND: redis://:${HOCWACHT_REDIS_PASSWORD}@redis:6379/2
+      HOCWACHT_S3_ENDPOINT_URL: http://seaweedfs:8333
+      HOCWACHT_S3_ACCESS_KEY: ${HOCWACHT_S3_ACCESS_KEY:?set HOCWACHT_S3_ACCESS_KEY}
+      HOCWACHT_S3_SECRET_KEY: ${HOCWACHT_S3_SECRET_KEY:?set HOCWACHT_S3_SECRET_KEY}
+      HOCWACHT_S3_BUCKET_PAYLOADS: ${HOCWACHT_S3_BUCKET_PAYLOADS:-hocwacht-payloads}
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "celery -A hocwacht.workers.celery_app:celery inspect ping -d celery@$$HOSTNAME --timeout 5 >/dev/null || exit 1"
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      seaweedfs:
+        condition: service_healthy
+      createbucket-seaweed:
+        condition: service_completed_successfully
+      migrate:
+        condition: service_completed_successfully
+
+  beat:
+    build: .
+    image: hocwacht:latest
+    restart: unless-stopped
+    command: celery -A hocwacht.workers.celery_app:celery beat --loglevel=info --schedule=/tmp/celerybeat-schedule
+    stop_grace_period: 35s
+    env_file:
+      - .env.prod
+    environment:
+      HOCWACHT_ENVIRONMENT: production
+      HOCWACHT_DEBUG: "false"
+      HOCWACHT_LOG_JSON: "true"
+      HOCWACHT_DATABASE_URL: postgresql+psycopg://${HOCWACHT_POSTGRES_USER:-postgres}:${HOCWACHT_POSTGRES_PASSWORD:?set HOCWACHT_POSTGRES_PASSWORD}@postgres:5432/${HOCWACHT_POSTGRES_DB:-hocwacht}
+      HOCWACHT_DATABASE_POOL_SIZE: ${HOCWACHT_BEAT_DB_POOL_SIZE:-1}
+      HOCWACHT_DATABASE_MAX_OVERFLOW: ${HOCWACHT_BEAT_DB_MAX_OVERFLOW:-1}
+      HOCWACHT_REDIS_URL: redis://:${HOCWACHT_REDIS_PASSWORD}@redis:6379/0
+      HOCWACHT_CELERY_BROKER_URL: redis://:${HOCWACHT_REDIS_PASSWORD}@redis:6379/1
+      HOCWACHT_CELERY_RESULT_BACKEND: redis://:${HOCWACHT_REDIS_PASSWORD}@redis:6379/2
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
+  redis_data:
+  seaweedfs_data:

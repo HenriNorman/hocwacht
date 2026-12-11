@@ -104,6 +104,27 @@ class InvalidWebhookPayloadError(HocwachtError):
         super().__init__(message, code="invalid_payload", status_code=400, **kwargs)
 
 
+class TooManyRequestsError(HocwachtError):
+    """The process is at its admission limit and shed this request."""
+
+    def __init__(
+        self,
+        message: str = "Too many concurrent requests",
+        *,
+        retry_after_seconds: int = 5,
+        **kwargs: Any,
+    ) -> None:
+        headers = dict(kwargs.pop("headers", {}) or {})
+        headers.setdefault("Retry-After", str(max(1, retry_after_seconds)))
+        super().__init__(
+            message,
+            code="too_many_requests",
+            status_code=429,
+            headers=headers,
+            **kwargs,
+        )
+
+
 class StorageUnavailableError(HocwachtError):
     """Object storage could not complete an operation the request depends on."""
 
@@ -209,6 +230,14 @@ async def validation_exception_handler(
 
 
 def register_exception_handlers(app: FastAPI) -> None:
-    app.add_exception_handler(HocwachtError, hocwacht_error_handler)
-    app.add_exception_handler(StarletteHTTPException, http_exception_handler)
-    app.add_exception_handler(RequestValidationError, validation_exception_handler)
+    # Starlette's handler protocol is wider than our concrete exception types;
+    # FastAPI dispatches by the registered class, so these are safe.
+    app.add_exception_handler(HocwachtError, hocwacht_error_handler)  # type: ignore[arg-type]
+    app.add_exception_handler(
+        StarletteHTTPException,
+        http_exception_handler,  # type: ignore[arg-type]
+    )
+    app.add_exception_handler(
+        RequestValidationError,
+        validation_exception_handler,  # type: ignore[arg-type]
+    )

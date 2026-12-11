@@ -103,4 +103,5 @@ class RequestContextMiddleware:
 def request_id_from_scope(scope: Scope) -> str | None:
     """Read the request id from a raw ASGI scope."""
     state = scope.get("state") or {}
-    return state.get("request_id")  # type: ignore[return-value]
+    request_id = state.get("request_id")
+    return request_id if isinstance(request_id, str) else None

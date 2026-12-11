@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, TypeVar
 from uuid import UUID
 
 from fastapi import APIRouter, Header, Response, status
@@ -285,7 +285,10 @@ async def delete_destination(
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
-def _require_value(value: object | None, field: str) -> object:
+_T = TypeVar("_T")
+
+
+def _require_value(value: _T | None, field: str) -> _T:
     if value is None:
         raise HocwachtError(
             f"{field} must not be null",

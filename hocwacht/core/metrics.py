@@ -33,6 +33,16 @@ RETRY_QUEUE_DEPTH = Gauge(
     "Deliveries claimed by the most recent retry-scanner pass.",
 )
 
+INGEST_INFLIGHT = Gauge(
+    "hocwacht_ingest_inflight",
+    "Webhook ingestions currently admitted by this API process.",
+)
+
+INGEST_REJECTED = Counter(
+    "hocwacht_ingest_rejected_total",
+    "Webhook ingestions shed because the process admission limit was reached.",
+)
+
 DEAD_LETTER = Counter(
     "hocwacht_dead_letter_total",
     "Deliveries moved to the dead-letter queue.",
@@ -60,15 +70,27 @@ def record_dead_letter(*, reason: str) -> None:
     DEAD_LETTER.labels(reason=reason).inc()
 
 
+def set_ingest_inflight(count: int) -> None:
+    INGEST_INFLIGHT.set(max(0, count))
+
+
+def record_ingest_rejected() -> None:
+    INGEST_REJECTED.inc()
+
+
 __all__ = [
     "DEAD_LETTER",
     "DELIVERIES",
     "DELIVERY_DURATION",
+    "INGEST_INFLIGHT",
+    "INGEST_REJECTED",
     "RETRY_QUEUE_DEPTH",
     "WEBHOOKS_RECEIVED",
     "observe_delivery_duration",
     "record_dead_letter",
     "record_delivery",
+    "record_ingest_rejected",
     "record_webhook_received",
+    "set_ingest_inflight",
     "set_retry_queue_depth",
 ]

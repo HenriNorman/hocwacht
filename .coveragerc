@@ -1,0 +1,19 @@
+[run]
+source =
+    hocwacht/core
+    hocwacht/services
+omit =
+    */__init__.py
+
+[report]
+fail_under = 80
+show_missing = True
+skip_covered = True
+exclude_lines =
+    pragma: no cover
+    if TYPE_CHECKING:
+    raise NotImplementedError
+    \.\.\.
+
+[html]
+directory = htmlcov

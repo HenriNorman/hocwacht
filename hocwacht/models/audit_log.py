@@ -21,7 +21,9 @@ class AuditLog(Base, UUIDPrimaryKeyMixin):
     """
 
     __tablename__ = "audit_logs"
-    __table_args__ = (Index("ix_audit_logs_org_id_created_at", "org_id", "created_at"),)
+    __table_args__ = (
+        Index("ix_audit_logs_org_id_created_at_id", "org_id", "created_at", "id"),
+    )
 
     org_id: Mapped[UUID] = mapped_column(
         ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False

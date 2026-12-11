@@ -1,24 +1,41 @@
-FROM python:3.14-slim
+# syntax=docker/dockerfile:1
+
+# ---------- build stage ----------
+FROM python:3.14-slim AS builder
+
+ENV PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+RUN python -m venv /opt/venv
+ENV PATH="/opt/venv/bin:${PATH}"
+
+WORKDIR /build
+COPY requirements.txt .
+RUN pip install --upgrade pip && \
+    pip install -r requirements.txt
+
+# ---------- runtime stage ----------
+FROM python:3.14-slim AS runtime
 
 LABEL org.opencontainers.image.title="Hocwacht"
 LABEL org.opencontainers.image.description="Hocwacht webhook relay, replay, and observability platform."
 
-ENV PYTHONDONTWRITEBYTECODE=1
-ENV PYTHONUNBUFFERED=1
-ENV PIP_NO_CACHE_DIR=1
-
-WORKDIR /code
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PATH="/opt/venv/bin:${PATH}"
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends curl libpq5 && \
-    rm -rf /var/lib/apt/lists/*
+    rm -rf /var/lib/apt/lists/* && \
+    groupadd --system --gid 10001 hocwacht && \
+    useradd --system --uid 10001 --gid hocwacht --home-dir /code hocwacht
 
-COPY requirements.txt .
+WORKDIR /code
 
-RUN pip install --upgrade pip && \
-    pip install -r requirements.txt
+COPY --from=builder /opt/venv /opt/venv
+COPY --chown=hocwacht:hocwacht . .
 
-COPY . .
+USER hocwacht:hocwacht
 
 EXPOSE 8000
 

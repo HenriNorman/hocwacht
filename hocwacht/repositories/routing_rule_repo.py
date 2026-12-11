@@ -88,7 +88,7 @@ async def update_with_version(
             updated_at=utcnow(),
         )
     )
-    return result.rowcount == 1
+    return result.rowcount == 1  # type: ignore[attr-defined]
 
 
 async def soft_delete_with_version(
@@ -114,4 +114,4 @@ async def soft_delete_with_version(
             updated_at=utcnow(),
         )
     )
-    return result.rowcount == 1
+    return result.rowcount == 1  # type: ignore[attr-defined]

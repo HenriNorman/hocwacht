@@ -2,10 +2,10 @@
 -- PostgreSQL database dump
 --
 
-\restrict dXfqO3GXinH7gpDgNOgLA5JTlIvRghlZrjhcFE6eyXbm4WqPkjgEo7WYBuG9uE5
+\restrict JOXAv9yfHA0W12VRneYIJ42nkf7pqr0cbeT5IkzXxoUx74JfgKCSaDLAvUUDQjn
 
 -- Dumped from database version 16.15
--- Dumped by pg_dump version 16.15
+-- Dumped by pg_dump version 16.15 (Ubuntu 16.15-0ubuntu0.24.04.1)
 
 SET statement_timeout = 0;
 SET lock_timeout = 0;
@@ -517,10 +517,10 @@ CREATE INDEX ix_api_keys_user_id ON public.api_keys USING btree (user_id);
 
 
 --
--- Name: ix_audit_logs_org_id_created_at; Type: INDEX; Schema: public; Owner: postgres
+-- Name: ix_audit_logs_org_id_created_at_id; Type: INDEX; Schema: public; Owner: postgres
 --
 
-CREATE INDEX ix_audit_logs_org_id_created_at ON public.audit_logs USING btree (org_id, created_at);
+CREATE INDEX ix_audit_logs_org_id_created_at_id ON public.audit_logs USING btree (org_id, created_at, id);
 
 
 --
@@ -549,6 +549,13 @@ CREATE INDEX ix_deliveries_event_id ON public.deliveries USING btree (event_id);
 --
 
 CREATE INDEX ix_deliveries_org_id ON public.deliveries USING btree (org_id);
+
+
+--
+-- Name: ix_deliveries_org_id_event_id_created_at; Type: INDEX; Schema: public; Owner: postgres
+--
+
+CREATE INDEX ix_deliveries_org_id_event_id_created_at ON public.deliveries USING btree (org_id, event_id, created_at);
 
 
 --
@@ -619,6 +626,13 @@ CREATE INDEX ix_events_org_id ON public.events USING btree (org_id);
 --
 
 CREATE INDEX ix_events_org_id_created_at ON public.events USING btree (org_id, created_at);
+
+
+--
+-- Name: ix_events_org_id_event_type_created_at; Type: INDEX; Schema: public; Owner: postgres
+--
+
+CREATE INDEX ix_events_org_id_event_type_created_at ON public.events USING btree (org_id, event_type, created_at);
 
 
 --
@@ -951,5 +965,5 @@ ALTER TABLE ONLY public.users
 -- PostgreSQL database dump complete
 --
 
-\unrestrict dXfqO3GXinH7gpDgNOgLA5JTlIvRghlZrjhcFE6eyXbm4WqPkjgEo7WYBuG9uE5
+\unrestrict JOXAv9yfHA0W12VRneYIJ42nkf7pqr0cbeT5IkzXxoUx74JfgKCSaDLAvUUDQjn
 

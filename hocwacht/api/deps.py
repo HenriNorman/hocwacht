@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from hocwacht.core.config import Settings
 from hocwacht.core.encryption import EncryptionService, encryption_service_for_key
-from hocwacht.core.exceptions import HocwachtError
+from hocwacht.core.exceptions import HocwachtError, TooManyRequestsError
 from hocwacht.services.storage.backend import StorageBackend
 
 _DEPENDENCY_UNAVAILABLE = "A required application dependency is not available"
@@ -87,6 +87,28 @@ def get_encryption_service(settings: AppSettings) -> EncryptionService:
     return encryption_service_for_key(settings.encryption_key.get_secret_value())
 
 
+async def get_ingest_slot(request: Request) -> AsyncIterator[None]:
+    """Admit or shed one webhook ingestion for this API process.
+
+    The slot is released when the request finishes, including on error, so a
+    single bad request cannot permanently consume capacity.
+    """
+    guard = getattr(request.app.state, "ingest_guard", None)
+    if guard is None:
+        yield
+        return
+
+    settings: Settings = request.app.state.settings
+    if not guard.try_acquire():
+        raise TooManyRequestsError(
+            retry_after_seconds=settings.ingest_retry_after_seconds
+        )
+    try:
+        yield
+    finally:
+        guard.release()
+
+
 # Convenient annotated aliases for endpoint signatures.
 DbSession = Annotated[AsyncSession, Depends(get_db_session)]
 RedisClient = Annotated[Redis, Depends(get_redis_client)]
@@ -94,6 +116,7 @@ S3Client = Annotated[BaseClient, Depends(get_s3_client)]
 StorageDep = Annotated[StorageBackend, Depends(get_storage_backend)]
 AppSettings = Annotated[Settings, Depends(get_app_settings)]
 EncryptionDep = Annotated[EncryptionService, Depends(get_encryption_service)]
+IngestSlot = Annotated[None, Depends(get_ingest_slot)]
 
 # Backwards-friendly aliases used by earlier feature skeletons.
 get_db = get_db_session

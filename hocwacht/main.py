@@ -9,6 +9,7 @@ from typing import Any
 import structlog
 from botocore.client import BaseClient
 from fastapi import FastAPI, HTTPException
+from fastapi.openapi.utils import get_openapi
 from fastapi.responses import Response
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from redis.asyncio import Redis
@@ -17,11 +18,13 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from hocwacht import __version__
 from hocwacht.api.v1.endpoints import health
 from hocwacht.api.v1.router import router as api_v1_router
+from hocwacht.core.backpressure import OverloadGuard
 from hocwacht.core.config import Settings, get_settings
 from hocwacht.core.exceptions import register_exception_handlers
 from hocwacht.core.logging import configure_logging
 from hocwacht.core.request_context import RequestContextMiddleware
 from hocwacht.db.session import build_engine, build_session_factory
+from hocwacht.schemas.errors import ErrorEnvelope, ValidationErrorEnvelope
 from hocwacht.services.storage.backend import StorageBackend
 from hocwacht.services.storage.factory import build_storage_backend
 from hocwacht.services.storage.s3 import build_s3_client
@@ -67,6 +70,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     engine: AsyncEngine = build_engine(settings)
     app.state.db_engine = engine
     app.state.db_session_factory = build_session_factory(engine)
+    app.state.ingest_guard = OverloadGuard(settings.ingest_max_inflight)
 
     redis_client = Redis.from_url(
         settings.redis_url,
@@ -107,6 +111,63 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         logger.info("application_stopped")
 
 
+_HTTP_METHODS = frozenset(
+    {"get", "put", "post", "delete", "patch", "head", "options", "trace"}
+)
+
+
+def _install_error_envelopes(app: FastAPI) -> None:
+    """Describe the real 422 body in the OpenAPI schema.
+
+    FastAPI documents ``HTTPValidationError`` by default, but this application
+    installs a handler that returns its own envelope.  Rewriting the exported
+    schema keeps ``/openapi.json`` aligned with what clients actually receive.
+    """
+
+    def openapi() -> dict[str, Any]:
+        if app.openapi_schema is not None:
+            return app.openapi_schema
+
+        schema = get_openapi(
+            title=app.title,
+            version=app.version,
+            description=app.description,
+            routes=app.routes,
+        )
+        components = schema.setdefault("components", {}).setdefault("schemas", {})
+        for name, model in (
+            ("ErrorEnvelope", ErrorEnvelope),
+            ("ValidationErrorEnvelope", ValidationErrorEnvelope),
+        ):
+            component = model.model_json_schema(
+                ref_template="#/components/schemas/{model}"
+            )
+            # Nested models are emitted under ``$defs``; move them next to the
+            # parent so local ``$ref`` values resolve against the document.
+            for definition, definition_schema in component.pop("$defs", {}).items():
+                components.setdefault(definition, definition_schema)
+            components[name] = component
+
+        validation_ref = {
+            "application/json": {
+                "schema": {"$ref": "#/components/schemas/ValidationErrorEnvelope"}
+            }
+        }
+        for path_item in schema.get("paths", {}).values():
+            for method, operation in path_item.items():
+                if method.lower() not in _HTTP_METHODS:
+                    continue
+                response = (operation.get("responses") or {}).get("422")
+                if response is not None:
+                    response["description"] = "Request validation failed"
+                    response["content"] = validation_ref
+
+        app.openapi_schema = schema
+        return schema
+
+    app.openapi = openapi  # type: ignore[method-assign]
+
+
 def create_app(
     settings: Settings | None = None,
     *,
@@ -143,6 +204,7 @@ def create_app(
 
     app.include_router(health.router)
     app.include_router(api_v1_router, prefix=resolved_settings.api_v1_prefix)
+    _install_error_envelopes(app)
 
     return app
 

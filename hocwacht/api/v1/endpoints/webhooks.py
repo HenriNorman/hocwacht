@@ -19,6 +19,7 @@ from hocwacht.api.deps import (
     AppSettings,
     DbSession,
     EncryptionDep,
+    IngestSlot,
     RedisClient,
     StorageDep,
 )
@@ -76,11 +77,21 @@ logger = structlog.get_logger(__name__)
         401: {"description": "Invalid signature or expired timestamp."},
         413: {"description": "Payload exceeds the source limit."},
         415: {"description": "Content-Type is not JSON."},
+        429: {
+            "description": "The process is at its admission limit; retry later.",
+            "headers": {
+                "Retry-After": {
+                    "description": "Seconds to wait before retrying.",
+                    "schema": {"type": "string"},
+                }
+            },
+        },
     },
 )
 async def receive_webhook(
     source_id: UUID,
     request: Request,
+    slot: IngestSlot,
     session: DbSession,
     redis: RedisClient,
     settings: AppSettings,

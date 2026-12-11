@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timedelta
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Header, Query, Request, Response, status
@@ -399,6 +399,7 @@ async def download_event_payload(
         raise NotFoundError("Event payload is stored inline and has no download")
 
     ttl = settings.payload_download_ttl_seconds
+    mode: Literal["stream", "presigned"]
     if settings.payload_download_mode == "presigned":
         try:
             url = await storage.presign_get(key, expires_in=ttl)

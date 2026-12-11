@@ -87,3 +87,39 @@ def _default_enqueue(delivery_id: UUID) -> None:
     from hocwacht.workers.tasks.delivery_tasks import execute_delivery
 
     execute_delivery.delay(str(delivery_id))
+
+
+async def dispatch_backlog(
+    session: AsyncSession,
+    *,
+    limit: int = 100,
+    max_batches: int = 50,
+    enqueue: Enqueue | None = None,
+    now: datetime | None = None,
+    publisher: StreamPublisher | None = None,
+) -> tuple[int, int]:
+    """Drain pending outbox rows, paging until the backlog is empty.
+
+    Beat triggers this on a short interval.  Dispatching only one page per tick
+    turns the page size and tick cadence into a hard throughput ceiling; looping
+    here lets a process enqueue a whole backlog in one run while workers scale
+    horizontally.  ``max_batches`` bounds a single run so one dispatcher cannot
+    starve other periodic tasks.
+
+    Returns ``(dispatched_total, batches_processed)``.
+    """
+    total = 0
+    batches = 0
+    while batches < max_batches:
+        dispatched = await dispatch_pending(
+            session,
+            limit=limit,
+            enqueue=enqueue,
+            now=now,
+            publisher=publisher,
+        )
+        total += dispatched
+        batches += 1
+        if dispatched < limit:
+            break
+    return total, batches

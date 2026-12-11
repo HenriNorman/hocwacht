@@ -177,7 +177,9 @@ async def execute_delivery(
             observe_delivery_duration(
                 outcome=kind.value, seconds=time.perf_counter() - started_clock
             )
-            error = _truncate(f"{type(exc).__name__}: {exc}", _MAX_ERROR_LENGTH)
+            error: str | None = _truncate(
+                f"{type(exc).__name__}: {exc}", _MAX_ERROR_LENGTH
+            )
             _add_attempt(
                 session,
                 delivery=delivery,

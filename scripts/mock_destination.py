@@ -16,6 +16,9 @@ The paths intentionally cover the delivery outcomes the worker must handle:
     Always ``503`` (retryable failure, eventually dead-lettered).
 ``/slow``
     Sleeps past a short destination timeout, then returns ``200``.
+``/latency/<milliseconds>``
+    Sleeps for the requested duration (capped at 10 seconds), then returns
+    ``200``.  Used by the load test to make worker throughput the bottleneck.
 
 The server keeps counters in memory and is safe for concurrent worker threads
 via a lock.
@@ -44,6 +47,13 @@ def _next_status(path: str, state_key: str) -> int:
         return HTTPStatus.SERVICE_UNAVAILABLE
     if path == "/slow":
         time.sleep(2)
+        return HTTPStatus.OK
+    if path.startswith("/latency/"):
+        try:
+            delay_ms = int(path.rsplit("/", 1)[1])
+        except ValueError:
+            return HTTPStatus.NOT_FOUND
+        time.sleep(min(max(delay_ms, 0), 10_000) / 1000)
         return HTTPStatus.OK
     if path == "/retry-then-success":
         key = f"{path}:{state_key}"

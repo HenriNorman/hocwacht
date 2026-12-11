@@ -86,6 +86,8 @@ def test_metrics_endpoint_exposes_counters_and_histograms(client: TestClient) ->
         "hocwacht_delivery_duration_seconds",
         "hocwacht_retry_queue_depth",
         "hocwacht_dead_letter_total",
+        "hocwacht_ingest_inflight",
+        "hocwacht_ingest_rejected_total",
     ):
         assert name in body
 

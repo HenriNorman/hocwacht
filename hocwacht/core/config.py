@@ -43,6 +43,8 @@ class Settings(BaseSettings):
     database_echo: bool = False
     database_pool_size: int = Field(default=5, ge=1)
     database_max_overflow: int = Field(default=10, ge=0)
+    database_pool_timeout_seconds: float = Field(default=30.0, gt=0)
+    database_pool_recycle_seconds: int = Field(default=1_800, ge=-1)
 
     # Redis ---------------------------------------------------------------
     redis_url: str = Field(..., min_length=1)
@@ -92,6 +94,11 @@ class Settings(BaseSettings):
 
     # Webhook ingestion ---------------------------------------------------
     webhook_timestamp_tolerance_seconds: int = Field(default=300, ge=1, le=86_400)
+    # Per-process admission control.  When this many ingestions are already in
+    # flight, new requests are shed immediately with 429 + Retry-After instead
+    # of queueing without bound.
+    ingest_max_inflight: int = Field(default=100, ge=1, le=10_000)
+    ingest_retry_after_seconds: int = Field(default=5, ge=1, le=300)
 
     # Event inspection ----------------------------------------------------
     # Event lists return only a bounded payload preview; the detail endpoint
@@ -111,7 +118,16 @@ class Settings(BaseSettings):
 
     # Routing and outbox --------------------------------------------------
     routing_rules_cache_ttl_seconds: int = Field(default=30, ge=1, le=3_600)
-    outbox_batch_size: int = Field(default=100, ge=1, le=1_000)
+    # Rows claimed per outbox batch.  The dispatcher loops until the outbox is
+    # empty (or the per-run cap is hit), so this is a page size, not a cap on
+    # how much work a single tick can enqueue.
+    outbox_batch_size: int = Field(default=200, ge=1, le=1_000)
+    # How often Beat triggers the outbox dispatcher.  Short ticks plus the
+    # drain loop keep queueing latency low without one broker message per row.
+    outbox_dispatch_interval_seconds: float = Field(default=1.0, gt=0)
+    # Upper bound on batches per tick.  This prevents a single dispatcher run
+    # from starving other tasks while still letting it drain a large backlog.
+    outbox_max_batches_per_run: int = Field(default=50, ge=1, le=1_000)
 
     # Delivery execution --------------------------------------------------
     # Retry backoff bounds.  Exponential backoff doubles the base delay and is
@@ -212,7 +228,7 @@ def get_settings() -> Settings:
     or pass a ``Settings`` instance directly to ``create_app``.
     """
     try:
-        return Settings()
+        return Settings()  # type: ignore[call-arg]
     except ValidationError as exc:
         problems = []
         for error in exc.errors(include_url=False):

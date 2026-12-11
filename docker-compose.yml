@@ -129,6 +129,8 @@ services:
     environment:
       HOCWACHT_ENVIRONMENT: ${HOCWACHT_ENVIRONMENT:-local}
       HOCWACHT_DATABASE_URL: postgresql+psycopg://${HOCWACHT_POSTGRES_USER:-postgres}:${HOCWACHT_POSTGRES_PASSWORD:-postgres}@postgres:5432/${HOCWACHT_POSTGRES_DB:-hocwacht}
+      HOCWACHT_DATABASE_POOL_SIZE: ${HOCWACHT_API_DB_POOL_SIZE:-5}
+      HOCWACHT_DATABASE_MAX_OVERFLOW: ${HOCWACHT_API_DB_MAX_OVERFLOW:-5}
       HOCWACHT_REDIS_URL: redis://redis:6379/0
       HOCWACHT_CELERY_BROKER_URL: redis://redis:6379/1
       HOCWACHT_CELERY_RESULT_BACKEND: redis://redis:6379/2
@@ -155,9 +157,10 @@ services:
   worker:
     build: .
     image: hocwacht:latest
-    container_name: hocwacht_worker
+    # No container_name: the worker must be scalable with
+    # ``docker compose up --scale worker=4``.
     restart: unless-stopped
-    command: celery -A hocwacht.workers.celery_app:celery worker --loglevel=info --concurrency=4
+    command: celery -A hocwacht.workers.celery_app:celery worker --loglevel=info --concurrency=${HOCWACHT_WORKER_CONCURRENCY:-4}
     stop_grace_period: 45s
     healthcheck:
       disable: true
@@ -166,6 +169,8 @@ services:
     environment:
       HOCWACHT_ENVIRONMENT: ${HOCWACHT_ENVIRONMENT:-local}
       HOCWACHT_DATABASE_URL: postgresql+psycopg://${HOCWACHT_POSTGRES_USER:-postgres}:${HOCWACHT_POSTGRES_PASSWORD:-postgres}@postgres:5432/${HOCWACHT_POSTGRES_DB:-hocwacht}
+      HOCWACHT_DATABASE_POOL_SIZE: ${HOCWACHT_WORKER_DB_POOL_SIZE:-2}
+      HOCWACHT_DATABASE_MAX_OVERFLOW: ${HOCWACHT_WORKER_DB_MAX_OVERFLOW:-2}
       HOCWACHT_REDIS_URL: redis://redis:6379/0
       HOCWACHT_CELERY_BROKER_URL: redis://redis:6379/1
       HOCWACHT_CELERY_RESULT_BACKEND: redis://redis:6379/2
@@ -201,6 +206,8 @@ services:
     environment:
       HOCWACHT_ENVIRONMENT: ${HOCWACHT_ENVIRONMENT:-local}
       HOCWACHT_DATABASE_URL: postgresql+psycopg://${HOCWACHT_POSTGRES_USER:-postgres}:${HOCWACHT_POSTGRES_PASSWORD:-postgres}@postgres:5432/${HOCWACHT_POSTGRES_DB:-hocwacht}
+      HOCWACHT_DATABASE_POOL_SIZE: ${HOCWACHT_BEAT_DB_POOL_SIZE:-1}
+      HOCWACHT_DATABASE_MAX_OVERFLOW: ${HOCWACHT_BEAT_DB_MAX_OVERFLOW:-1}
       HOCWACHT_REDIS_URL: redis://redis:6379/0
       HOCWACHT_CELERY_BROKER_URL: redis://redis:6379/1
       HOCWACHT_CELERY_RESULT_BACKEND: redis://redis:6379/2

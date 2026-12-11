@@ -4,5 +4,9 @@
 
 pytest>=8,<10
 pytest-asyncio>=0.24,<2
+pytest-cov>=5,<8
 # Keep this pinned so lint results are identical between local and CI.
 ruff==0.17.6
+mypy>=1.11,<2
+locust>=2.29,<3
+jsonschema>=4.22,<5

@@ -22,7 +22,7 @@ from hocwacht.services.delivery.delivery_executor import (
     execute_delivery as run_delivery,
 )
 from hocwacht.services.delivery.delivery_scheduler import enqueue_due_deliveries
-from hocwacht.services.delivery.outbox_dispatcher import dispatch_pending
+from hocwacht.services.delivery.outbox_dispatcher import dispatch_backlog
 from hocwacht.services.storage.factory import build_storage_backend
 from hocwacht.services.stream import RedisStreamPublisher
 from hocwacht.workers.celery_app import celery
@@ -59,13 +59,19 @@ async def _dispatch_outbox() -> dict[str, int]:
     redis_client = _stream_redis(settings)
     try:
         session_factory = build_session_factory(engine)
+        publisher = RedisStreamPublisher(redis_client)
         async with session_factory() as session:
-            dispatched = await dispatch_pending(
+            # Drain the outbox instead of enqueueing a single page per Beat
+            # tick.  A fixed page on a slow cadence caps throughput regardless
+            # of worker count; looping until the backlog is empty lets workers
+            # actually scale.
+            total, batches = await dispatch_backlog(
                 session,
                 limit=settings.outbox_batch_size,
-                publisher=RedisStreamPublisher(redis_client),
+                max_batches=settings.outbox_max_batches_per_run,
+                publisher=publisher,
             )
-            return {"dispatched": dispatched}
+        return {"dispatched": total, "batches": batches}
     finally:
         await redis_client.aclose()
         await engine.dispose()
